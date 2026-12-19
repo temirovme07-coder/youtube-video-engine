@@ -30,6 +30,14 @@ on:
         options:
           - short
           - long
+      image_mode:
+        description: "Dual AI image strategy (fast_fallback = CF then HF; best_of_both = both in parallel, pick sharpest)"
+        required: true
+        type: choice
+        default: "fast_fallback"
+        options:
+          - fast_fallback
+          - best_of_both
       topic:
         description: "Video topic (or full custom script text when mode=custom_script)"
         required: true
@@ -60,7 +68,7 @@ jobs:
   generate:
     name: Build & Deliver Video
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -88,13 +96,16 @@ jobs:
           NICHE: ${{ github.event.inputs.niche }}
           MODE: ${{ github.event.inputs.mode }}
           FORMAT: ${{ github.event.inputs.format }}
+          IMAGE_MODE: ${{ github.event.inputs.image_mode }}
           TOPIC: ${{ github.event.inputs.topic }}
           VOICE: ${{ github.event.inputs.voice }}
           SUBTITLES: ${{ github.event.inputs.subtitles }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python generate_video.py
 
       - name: Upload generated video & assets as artifact
