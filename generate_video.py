@@ -6,7 +6,7 @@ Pipeline:
   Step A: Scripting & multi-image beats (3-5 distinct visual prompts per block)
           + 3 high-CTR thumbnail prompts via Gemini API (google-generativeai).
   Step B: Voiceover (.mp3) & word-level timing (.srt + pixel-accurate .ass) via Edge-TTS.
-  Step C: Parallel image & thumbnail generation via Pollinations.ai (Flux model).
+  Step C: Sequential image & thumbnail generation via Pollinations.ai (Flux/Turbo, nologo=true).
   Step D: Smooth alternating Ken Burns assembly + optional dynamic subtitle burning via FFmpeg.
   Step E: Delivery of 3 thumbnails + final_video.mp4 (auto-split if >50MB) via Telegram Bot API.
 """
@@ -25,10 +25,8 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -179,8 +177,7 @@ class Config:
     output_dir: Path
     gemini_model_override: Optional[str] = None
     pollinations_api_key: Optional[str] = None
-    max_workers: int = 4
-    min_request_interval: float = 1.0
+    min_request_interval: float = 3.0
 
     @property
     def width(self) -> int:
@@ -252,16 +249,10 @@ def load_config() -> Config:
     parser.add_argument("--chat-id", dest="chat_id", default=os.getenv("CHAT_ID", ""))
     parser.add_argument("--output-dir", dest="output_dir", default=os.getenv("OUTPUT_DIR", "output"))
     parser.add_argument(
-        "--max-workers",
-        dest="max_workers",
-        type=int,
-        default=int(os.getenv("MAX_WORKERS", "4")),
-    )
-    parser.add_argument(
         "--min-request-interval",
         dest="min_request_interval",
         type=float,
-        default=float(os.getenv("POLLINATIONS_MIN_INTERVAL", "1.0")),
+        default=float(os.getenv("POLLINATIONS_MIN_INTERVAL", "3.0")),
     )
     args = parser.parse_args()
 
@@ -304,8 +295,7 @@ def load_config() -> Config:
         output_dir=output_dir,
         gemini_model_override=gemini_model_override,
         pollinations_api_key=pollinations_api_key,
-        max_workers=max(1, min(args.max_workers, 6)),
-        min_request_interval=max(0.25, args.min_request_interval),
+        min_request_interval=max(0.0, args.min_request_interval),
     )
 
 
@@ -1186,26 +1176,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # ---------------------------------------------------------------------------
-# Step C: Parallel Image & Thumbnail Generation (Pollinations.ai Flux)
+# Step C: Sequential Image & Thumbnail Generation (Pollinations.ai Flux/Turbo)
 # ---------------------------------------------------------------------------
 
-
-class RateLimiter:
-    def __init__(self, min_interval: float) -> None:
-        self._min_interval = min_interval
-        self._lock = threading.Lock()
-        self._next_allowed = 0.0
-
-    def wait(self) -> None:
-        with self._lock:
-            now = time.monotonic()
-            if now < self._next_allowed:
-                sleep_for = self._next_allowed - now
-            else:
-                sleep_for = 0.0
-            self._next_allowed = max(now, self._next_allowed) + self._min_interval
-        if sleep_for > 0:
-            time.sleep(sleep_for)
+POLLINATIONS_RETRY_BACKOFFS = (5, 10, 15, 20)
+POLLINATIONS_MODELS = ("flux", "turbo")
 
 
 def _deterministic_seed(label: str, attempt: int = 0) -> int:
@@ -1261,7 +1236,6 @@ def _fetch_single_image(
     prompt: str,
     out_path: Path,
     cfg: Config,
-    limiter: RateLimiter,
     label: str,
     max_attempts: int = 5,
 ) -> Tuple[Path, bool]:
@@ -1273,42 +1247,76 @@ def _fetch_single_image(
         headers["Authorization"] = f"Bearer {cfg.pollinations_api_key}"
 
     encoded_prompt = urllib.parse.quote(prompt, safe="")
-    model_schedule = ("flux", "flux", "turbo", None, "flux")
+    last_error = "unknown error"
 
     for attempt in range(max_attempts):
-        limiter.wait()
         seed = _deterministic_seed(label, attempt)
-        model_choice = model_schedule[attempt % len(model_schedule)]
+        model_choice = POLLINATIONS_MODELS[attempt % len(POLLINATIONS_MODELS)]
         params: Dict[str, Any] = {
+            "model": model_choice,
             "width": cfg.width,
             "height": cfg.height,
             "seed": seed,
-            "nologo": "true",
             "safe": "true",
             "enhance": "false",
+            "nologo": "true",
         }
-        if model_choice:
-            params["model"] = model_choice
         url = f"{POLLINATIONS_BASE_URL}{encoded_prompt}?{urllib.parse.urlencode(params)}"
+        if "nologo=true" not in url:
+            url += "&nologo=true"
 
         try:
-            resp = requests.get(url, headers=headers, timeout=(15, 75))
-            if resp.status_code == 200 and resp.content and len(resp.content) > 4096:
-                ctype = resp.headers.get("Content-Type", "").lower()
-                if "text/html" in ctype or "application/json" in ctype:
-                    raise ValueError(f"Unexpected Content-Type: {ctype}")
-                _validate_and_save_image(resp.content, out_path, cfg.width, cfg.height)
-                return out_path, True
-            raise RuntimeError(f"HTTP {resp.status_code} (len={len(resp.content)})")
-        except Exception as exc:
-            backoff = min(20.0, (2.2 ** attempt) + random.uniform(0.3, 1.2))
-            log.warning(
-                "Image [%s] attempt %d/%d failed (%s). Waiting %.1fs...",
-                label, attempt + 1, max_attempts, exc, backoff,
-            )
-            time.sleep(backoff)
+            resp = requests.get(url, headers=headers, timeout=60)
+            ctype = resp.headers.get("Content-Type", "").lower()
 
-    log.error("Image [%s] exhausted retries; generating niche-styled fallback frame.", label)
+            if resp.status_code != 200:
+                snippet = resp.text[:300].replace("\n", " ").strip()
+                raise RuntimeError(
+                    f"HTTP {resp.status_code} | Content-Type='{ctype}' | "
+                    f"bytes={len(resp.content)} | body='{snippet}'"
+                )
+
+            if not ctype.startswith("image/"):
+                snippet = resp.text[:300].replace("\n", " ").strip()
+                raise ValueError(
+                    f"HTTP {resp.status_code} returned non-image Content-Type='{ctype}' | "
+                    f"bytes={len(resp.content)} | body='{snippet}'"
+                )
+
+            if not resp.content or len(resp.content) <= 4096:
+                raise ValueError(
+                    f"HTTP {resp.status_code} image payload too small ({len(resp.content)} bytes)"
+                )
+
+            _validate_and_save_image(resp.content, out_path, cfg.width, cfg.height)
+            log.info(
+                "  Image [%s] OK (model=%s, attempt=%d/%d, %d bytes, nologo=true)",
+                label, model_choice, attempt + 1, max_attempts, len(resp.content),
+            )
+            return out_path, True
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < max_attempts - 1:
+                backoff = POLLINATIONS_RETRY_BACKOFFS[
+                    min(attempt, len(POLLINATIONS_RETRY_BACKOFFS) - 1)
+                ]
+                next_model = POLLINATIONS_MODELS[(attempt + 1) % len(POLLINATIONS_MODELS)]
+                log.warning(
+                    "  Image [%s] attempt %d/%d FAILED (model=%s) -> %s. "
+                    "Retrying in %ds with model=%s...",
+                    label, attempt + 1, max_attempts, model_choice, last_error, backoff, next_model,
+                )
+                time.sleep(backoff)
+            else:
+                log.error(
+                    "  Image [%s] attempt %d/%d FAILED (model=%s) -> %s. No retries remaining.",
+                    label, attempt + 1, max_attempts, model_choice, last_error,
+                )
+
+    log.error(
+        "Image [%s] FAILED all %d retries (last error: %s). Falling back to niche-styled gradient frame.",
+        label, max_attempts, last_error,
+    )
     _create_niche_fallback_image(out_path, cfg, _deterministic_seed(label))
     return out_path, False
 
@@ -1328,7 +1336,7 @@ def generate_all_images(
     for i, t_prompt in enumerate(plan.thumbnail_prompts, start=1):
         tp = thumbs_dir / f"thumbnail_{i}.jpg"
         thumb_paths.append(tp)
-        tasks.append((f"thumb_{i}", t_prompt, tp, 6))
+        tasks.append((f"thumb_{i}", t_prompt, tp, 5))
 
     # All scene beat images
     for block in plan.blocks:
@@ -1338,38 +1346,33 @@ def generate_all_images(
             block.image_paths.append(ip)
             tasks.append((f"b{block.index:04d}_i{j:02d}", img_prompt, ip, 5))
 
+    delay = cfg.min_request_interval
     log.info(
-        "Step C: Fetching %d images (%d scene beats + %d thumbnails) at %dx%d using Pollinations.ai (Flux, workers=%d)...",
-        len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths), cfg.width, cfg.height, cfg.max_workers,
+        "Step C: Fetching %d images sequentially (%d scene beats + %d thumbnails) at %dx%d "
+        "via Pollinations.ai (flux/turbo, nologo=true, delay=%.1fs, timeout=60s)...",
+        len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths), cfg.width, cfg.height, delay,
     )
 
-    limiter = RateLimiter(cfg.min_request_interval)
     ok_count = 0
     fallback_count = 0
-    done_count = 0
 
-    with ThreadPoolExecutor(max_workers=cfg.max_workers) as pool:
-        future_map = {
-            pool.submit(_fetch_single_image, prompt, out_path, cfg, limiter, label, max_tries): label
-            for label, prompt, out_path, max_tries in tasks
-        }
-        for future in as_completed(future_map):
-            label = future_map[future]
-            done_count += 1
-            try:
-                _, ok = future.result()
-                if ok:
-                    ok_count += 1
-                else:
-                    fallback_count += 1
-            except Exception as exc:
+    for idx, (label, prompt, out_path, max_tries) in enumerate(tasks, start=1):
+        if idx > 1 and delay > 0:
+            time.sleep(delay)
+        log.info("  [%d/%d] Fetching %s...", idx, len(tasks), label)
+        try:
+            _, ok = _fetch_single_image(prompt, out_path, cfg, label, max_tries)
+            if ok:
+                ok_count += 1
+            else:
                 fallback_count += 1
-                log.error("Unexpected error generating image %s: %s", label, exc)
-            if done_count % 10 == 0 or done_count == len(tasks):
-                log.info(
-                    "  Images progress: %d/%d (live=%d, fallback=%d)",
-                    done_count, len(tasks), ok_count, fallback_count,
-                )
+        except Exception as exc:
+            fallback_count += 1
+            log.error(
+                "  Unexpected error generating image [%s]: %s: %s. Falling back to niche gradient frame.",
+                label, type(exc).__name__, exc,
+            )
+            _create_niche_fallback_image(out_path, cfg, _deterministic_seed(label))
 
     log.info("Step C complete: %d live images, %d fallback frames.", ok_count, fallback_count)
     return thumb_paths
