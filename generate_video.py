@@ -3,11 +3,14 @@
 Automated $0-Cost Cloud YouTube Video Generation Engine.
 
 Pipeline:
-  Step A: Scripting & multi-image beats (3-5 distinct visual prompts per block)
-          + 3 high-CTR thumbnail prompts via Gemini API (google-generativeai).
+  Step A: Cinematic Gemini Director scripting & multi-image beats (3-5 distinct visual prompts
+          with emotion, camera_motion, and color_palette per block) + 3 high-CTR thumbnail prompts.
   Step B: Voiceover (.mp3) & word-level timing (.srt + pixel-accurate .ass) via Edge-TTS.
-  Step C: Sequential image & thumbnail generation via Pollinations.ai (Flux/Turbo, nologo=true).
-  Step D: Smooth alternating Ken Burns assembly + optional dynamic subtitle burning via FFmpeg.
+  Step C: Dual Free AI Image Engine — Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)
+          + Hugging Face Inference API (black-forest-labs/FLUX.1-schnell) with fast_fallback /
+          best_of_both sharpness selection and safe 3-worker concurrency (zero watermarks).
+  Step D: Smooth director-assigned Ken Burns assembly + ambient background music mixing
+          (volume=0.14, 1.5s fade-in, 2s fade-out) + optional dynamic subtitle burning via FFmpeg.
   Step E: Delivery of 3 thumbnails + final_video.mp4 (auto-split if >50MB) via Telegram Bot API.
 """
 
@@ -15,19 +18,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
+import base64
 import json
 import logging
 import math
 import os
-import random
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
-import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,7 +39,7 @@ import edge_tts
 import google.generativeai as genai
 import requests
 from mutagen.mp3 import MP3
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -56,7 +60,17 @@ log = logging.getLogger("yt-auto-engine")
 DEFAULT_VOICE = "en-US-ChristopherNeural"
 FPS = 30
 TELEGRAM_MAX_BYTES = 48 * 1024 * 1024  # 48 MB safety margin below 50 MB Bot API limit
-POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
+CF_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+HF_FLUX_MODEL = "black-forest-labs/FLUX.1-schnell"
+HF_ROUTER_URL = f"https://router.huggingface.co/hf-inference/models/{HF_FLUX_MODEL}"
+HF_LEGACY_URL = f"https://api-inference.huggingface.co/models/{HF_FLUX_MODEL}"
+IMAGE_REQUEST_TIMEOUT = 15
+IMAGE_MAX_RETRIES = 2
+IMAGE_MAX_WORKERS = 3
+VALID_IMAGE_MODES = ("fast_fallback", "best_of_both")
+BGM_VOLUME = 0.14
+BGM_FADE_IN_SEC = 1.5
+BGM_FADE_OUT_SEC = 2.0
 
 VALID_NICHES = (
     "finance_all",
@@ -134,14 +148,19 @@ STYLE_LOCK: Dict[str, Dict[str, Any]] = {
         "label": "Daily Stoicism Series (Cliffhanger)",
         "description": "Daily Stoic philosophy storytelling ending on a cliffhanger for Part 2.",
         "style": (
-            "dramatic classical marble statue, obsidian shadows, warm golden rim lighting, "
-            "drifting subtle dust motes in moody shaft of light, cinematic dark minimal stone background, "
-            "ultra-detailed carved marble texture"
+            "cinematic ancient Roman historical drama photography, obsidian shadows, warm golden rim lighting, "
+            "drifting subtle dust motes in moody shaft of light, atmospheric stone and bronze textures, "
+            "ultra-detailed film grain aesthetic — vary scenes across Roman senators, emperors in armor, "
+            "candlelit scroll desks, storm-swept Mediterranean cliffs, rain-soaked courtyards, and human characters "
+            "acting out the story (NEVER repeat generic marble busts or statues across consecutive scenes)"
         ),
         "palette": ((12, 12, 14), (36, 32, 28), (222, 178, 92)),
         "tone": "calm, resonant, timeless, authoritative, and suspenseful at the ending",
         "extra_rule": (
-            "CRITICAL: End the final narration block with a compelling cliffhanger hook such as "
+            "CRITICAL VISUAL VARIETY: Depict REAL living historical scenes and distinct symbolic moments "
+            "(emperors writing by oil lamp, soldiers standing firm in rain, roaring senate halls, cracked hourglasses, "
+            "hand gripping a wooden sword hilt, stormy harbor ships) — do NOT output repetitive marble busts or statues. "
+            "CRITICAL NARRATION: End the final narration block with a compelling cliffhanger hook such as "
             "'Follow for Part 2.' or 'Continued in the next part.' leaving the viewer eager to hear the conclusion."
         ),
     },
@@ -175,9 +194,20 @@ class Config:
     gemini_api_key: str
     telegram_bot_token: str
     output_dir: Path
+    image_mode: str = "fast_fallback"
+    cf_account_id: Optional[str] = None
+    cf_api_token: Optional[str] = None
+    hf_token: Optional[str] = None
     gemini_model_override: Optional[str] = None
-    pollinations_api_key: Optional[str] = None
-    min_request_interval: float = 3.0
+    bgm_path: Optional[Path] = None
+
+    @property
+    def has_cloudflare(self) -> bool:
+        return bool(self.cf_account_id and self.cf_api_token)
+
+    @property
+    def has_huggingface(self) -> bool:
+        return bool(self.hf_token)
 
     @property
     def width(self) -> int:
@@ -206,6 +236,9 @@ class NarrationBlock:
     narration: str
     image_prompts: List[str]
     chapter: str = ""
+    emotion: str = ""
+    color_palette: str = ""
+    camera_motion: List[str] = field(default_factory=list)
     audio_path: Optional[Path] = None
     duration: float = 0.0
     segment_path: Optional[Path] = None
@@ -249,16 +282,17 @@ def load_config() -> Config:
     parser.add_argument("--chat-id", dest="chat_id", default=os.getenv("CHAT_ID", ""))
     parser.add_argument("--output-dir", dest="output_dir", default=os.getenv("OUTPUT_DIR", "output"))
     parser.add_argument(
-        "--min-request-interval",
-        dest="min_request_interval",
-        type=float,
-        default=float(os.getenv("POLLINATIONS_MIN_INTERVAL", "3.0")),
+        "--image-mode",
+        dest="image_mode",
+        default=os.getenv("IMAGE_MODE", "fast_fallback"),
     )
+    parser.add_argument("--bgm-path", dest="bgm_path", default=os.getenv("BGM_PATH", ""))
     args = parser.parse_args()
 
     niche = (args.niche or "").strip().lower()
     mode = (args.mode or "").strip().lower()
     video_format = (args.video_format or "").strip().lower()
+    image_mode = (args.image_mode or "fast_fallback").strip().lower()
     topic = (args.topic or "").strip()
     voice = (args.voice or DEFAULT_VOICE).strip() or DEFAULT_VOICE
     subtitles = parse_bool(args.subtitles, default=True)
@@ -266,7 +300,11 @@ def load_config() -> Config:
     gemini_api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     telegram_bot_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
     gemini_model_override = (os.getenv("GEMINI_MODEL") or "").strip() or None
-    pollinations_api_key = (os.getenv("POLLINATIONS_API_KEY") or "").strip() or None
+    cf_account_id = (os.getenv("CF_ACCOUNT_ID") or "").strip() or None
+    cf_api_token = (os.getenv("CF_API_TOKEN") or "").strip() or None
+    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
+    bgm_raw = (args.bgm_path or "").strip()
+    bgm_path = Path(bgm_raw).resolve() if bgm_raw else None
 
     if niche not in VALID_NICHES:
         raise ValueError(f"Invalid NICHE '{niche}'. Must be one of: {', '.join(VALID_NICHES)}")
@@ -274,10 +312,17 @@ def load_config() -> Config:
         raise ValueError(f"Invalid MODE '{mode}'. Must be one of: {', '.join(VALID_MODES)}")
     if video_format not in VALID_FORMATS:
         raise ValueError(f"Invalid FORMAT '{video_format}'. Must be one of: {', '.join(VALID_FORMATS)}")
+    if image_mode not in VALID_IMAGE_MODES:
+        raise ValueError(f"Invalid IMAGE_MODE '{image_mode}'. Must be one of: {', '.join(VALID_IMAGE_MODES)}")
     if not topic:
         raise ValueError("TOPIC is required (or custom script text when MODE=custom_script).")
     if not gemini_api_key:
         raise ValueError("GEMINI_API_KEY environment variable is required.")
+    if not (cf_account_id and cf_api_token) and not hf_token:
+        raise ValueError(
+            "At least one image provider secret is required: "
+            "CF_ACCOUNT_ID + CF_API_TOKEN (Cloudflare Workers AI) and/or HF_TOKEN (Hugging Face)."
+        )
 
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -293,9 +338,12 @@ def load_config() -> Config:
         gemini_api_key=gemini_api_key,
         telegram_bot_token=telegram_bot_token,
         output_dir=output_dir,
+        image_mode=image_mode,
+        cf_account_id=cf_account_id,
+        cf_api_token=cf_api_token,
+        hf_token=hf_token,
         gemini_model_override=gemini_model_override,
-        pollinations_api_key=pollinations_api_key,
-        min_request_interval=max(0.0, args.min_request_interval),
+        bgm_path=bgm_path,
     )
 
 
@@ -353,24 +401,55 @@ def clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
-def normalize_visual_prompt(raw: str, style_lock: str, aspect_phrase: str, max_len: int = 760) -> str:
+def normalize_visual_prompt(
+    raw: str,
+    style_lock: str,
+    aspect_phrase: str,
+    color_palette: str = "",
+    emotion: str = "",
+    max_len: int = 1500,
+) -> str:
     prompt = clean_text(raw)
     prompt = prompt.replace('"', "").replace("`", "")
-    # Avoid duplicating STYLE_LOCK if Gemini already pasted part of it
-    style_snippet = style_lock.split(",")[0].strip().lower()
     parts = [prompt]
+    if emotion and emotion.lower() not in prompt.lower():
+        parts.append(f"emotional mood: {emotion}")
+    if color_palette and color_palette.lower()[:12] not in prompt.lower():
+        parts.append(f"color palette & lighting: {color_palette}")
+    style_snippet = style_lock.split(",")[0].strip().lower()
     if style_snippet not in prompt.lower():
         parts.append(style_lock)
     parts.append(aspect_phrase)
-    parts.append("no watermark, no logo, no gibberish text, crisp sharp focus")
+    parts.append("photorealistic rich detail, no watermark, no logo, no gibberish text, crisp sharp focus")
     full = ", ".join(p for p in parts if p)
     if len(full) > max_len:
-        # Preserve style & composition tail by trimming scene description first
         tail = f", {style_lock}, {aspect_phrase}, no watermark, no logo, crisp focus"
-        allowed_head = max(120, max_len - len(tail))
+        allowed_head = max(200, max_len - len(tail))
         head = prompt[:allowed_head].rsplit(" ", 1)[0].rstrip(",.;:")
         full = f"{head}{tail}"
     return full
+
+
+def normalize_camera_motions(raw_motions: List[str], beat_count: int, prev_motion: str = "") -> List[str]:
+    """Ensure every image frame gets an alternating valid Ken Burns camera motion."""
+    valid = set(KEN_BURNS_EFFECTS)
+    result: List[str] = []
+    last = prev_motion
+    fallback_idx = 0
+
+    for i in range(beat_count):
+        candidate = clean_text(raw_motions[i]).lower() if i < len(raw_motions) else ""
+        if candidate not in valid or candidate == last:
+            # Pick next motion in rotation different from last
+            for step in range(len(KEN_BURNS_EFFECTS)):
+                pick = KEN_BURNS_EFFECTS[(fallback_idx + step) % len(KEN_BURNS_EFFECTS)]
+                if pick != last:
+                    candidate = pick
+                    fallback_idx = (fallback_idx + step + 1) % len(KEN_BURNS_EFFECTS)
+                    break
+        result.append(candidate)
+        last = candidate
+    return result
 
 
 def extract_json_object(text: str) -> Dict[str, Any]:
@@ -607,20 +686,25 @@ class GeminiClient:
 
 
 def build_video_plan(cfg: Config) -> VideoPlan:
-    log.info("Step A: Generating English script & multi-image beats with Gemini...")
+    log.info("Step A: Generating cinematic director script & multi-image beats with Gemini...")
     niche_cfg = STYLE_LOCK[cfg.niche]
     style_desc = niche_cfg["style"]
     client = GeminiClient(cfg.gemini_api_key, cfg.gemini_model_override)
 
     system_prompt = (
-        "You are an elite YouTube retention scriptwriter and cinematic art director. "
+        "You are an award-winning film director, cinematographer, and elite YouTube retention scriptwriter. "
         "STRICT REQUIREMENT: Output strictly in English and return ONLY valid JSON with no commentary. "
         f"Niche: {niche_cfg['label']} ({niche_cfg['description']}). "
         f"Tone: {niche_cfg['tone']}. "
-        f"Visual STYLE_LOCK to reflect in every image prompt: {style_desc}. "
+        f"Visual STYLE_LOCK: {style_desc}. "
         f"Niche rule: {niche_cfg['extra_rule']} "
-        "Visual prompts must describe concrete, filmable scenes (subject, action, camera angle, lighting, setting, mood) "
-        "with NO gibberish text, NO captions, and NO watermarks."
+        "CRITICAL CINEMATIC DIRECTOR RULES for every single image_prompt:\n"
+        "1) Exact subject & specific action/event happening in that moment — NEVER repeat generic busts, statues, or static portraits across scenes!\n"
+        "2) Facial expression and body language reflecting the block's exact emotion.\n"
+        "3) Rich, concrete, detailed background environment (architecture, weather, props, depth).\n"
+        "4) Specific lighting, shadows, and color palette matching the mood.\n"
+        "5) Camera composition & lens framing (extreme close-up, wide establishing shot, over-the-shoulder, low-angle hero shot, dutch angle, etc.).\n"
+        "NO gibberish text, NO captions, NO watermarks, and NO vague keyword lists — write each prompt as a vivid, self-contained film still description."
     )
 
     if cfg.mode == "custom_script":
@@ -634,20 +718,34 @@ def build_video_plan(cfg: Config) -> VideoPlan:
     if cfg.niche == "shorts_stoic_series":
         enforce_stoic_cliffhanger(plan.blocks)
 
+    prev_motion = ""
     for idx, block in enumerate(plan.blocks, start=1):
         block.index = idx
         block.narration = clean_text(block.narration)
+        block.emotion = clean_text(block.emotion) or "focused intensity"
+        block.color_palette = clean_text(block.color_palette)
         raw_beats = enforce_image_beat_count(block.image_prompts, block.narration, min_beats=3, max_beats=5)
         block.image_prompts = [
-            normalize_visual_prompt(p, style_desc, cfg.aspect_phrase) for p in raw_beats
+            normalize_visual_prompt(
+                p,
+                style_desc,
+                cfg.aspect_phrase,
+                color_palette=block.color_palette,
+                emotion=block.emotion,
+            )
+            for p in raw_beats
         ]
+        block.camera_motion = normalize_camera_motions(
+            block.camera_motion, len(block.image_prompts), prev_motion=prev_motion
+        )
+        prev_motion = block.camera_motion[-1]
 
     # Ensure strictly 3 distinct high-CTR thumbnail prompts
     raw_thumbs = [clean_text(t) for t in plan.thumbnail_prompts if clean_text(t)]
     thumb_angles = [
-        "dramatic high-contrast heroic composition, central focal point, intense rim light, viral YouTube thumbnail style",
-        "split-contrast visual tension showing cause and effect, bold depth of field, striking color contrast",
-        "mysterious extreme close-up focal object with glowing accents, dramatic negative space, click-worthy composition",
+        "dramatic high-contrast heroic close-up composition, central focal point, intense rim light, viral YouTube thumbnail art",
+        "split-contrast visual tension showing dramatic conflict and consequence, bold depth of field, striking color contrast",
+        "mysterious extreme close-up symbolic object in dramatic storm/candle light, glowing accents, click-worthy composition",
     ]
     while len(raw_thumbs) < 3:
         angle = thumb_angles[len(raw_thumbs) % len(thumb_angles)]
@@ -677,14 +775,19 @@ def _build_short_auto_plan(
         if cfg.niche == "shorts_stoic_series"
         else ""
     )
-    user_prompt = f"""Create a high-retention vertical YouTube Short (9:16, target 48-58 seconds total) on the topic:
+    user_prompt = f"""Direct a high-retention vertical YouTube Short (9:16, target 48-58 seconds total) on the topic:
 "{cfg.topic}"
 
 Structure requirements:
 - Produce 6 to 8 narration blocks.
 - Each block MUST be 16 to 24 spoken words (~6-10 seconds at natural pace). Total script ~120-150 words.
 - Open with an explosive scroll-stopping hook in Block 1 (first 2 seconds matter!).
-- CRITICAL FOR RETENTION: Each narration block MUST contain 3 to 5 DISTINCT sequential "image_prompts" (so the visual cuts every 2-3 seconds in sync with the narration — NEVER repeat the same shot).
+- EVERY block MUST specify:
+  * "narration": punchy spoken English text.
+  * "emotion": exact emotional beat (e.g., "controlled rage", "shocked realization", "cold determination").
+  * "color_palette": exact lighting & colors matching the niche and emotion (e.g., "obsidian dark shadows, warm golden rim light, crimson embers").
+  * "camera_motion": array matching image_prompts length using strictly alternating values from ["zoom_in", "zoom_out", "pan_left", "pan_right"].
+  * "image_prompts": 3 to 5 DISTINCT sequential cinematic descriptions (cutting every 2.5-3.5 seconds). EACH prompt MUST specify: (1) exact subject & concrete action happening, (2) facial expression/body language, (3) rich detailed environment/background, (4) lighting, shadows & color palette, (5) camera composition (close-up, wide establishing shot, over-the-shoulder, etc.). NEVER repeat generic busts or statues!
 - Also provide 3 DISTINCT high-CTR vertical thumbnail prompts.
 {stoic_line}
 Return EXACTLY this JSON schema:
@@ -692,21 +795,24 @@ Return EXACTLY this JSON schema:
   "title": "Catchy high-CTR title under 70 chars",
   "description": "Engaging 2-3 sentence English description with 4-6 relevant hashtags including #Shorts",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "shorts"],
-  "thumbnail_prompts": ["prompt 1", "prompt 2", "prompt 3"],
+  "thumbnail_prompts": ["vivid thumbnail scene 1", "vivid thumbnail scene 2", "vivid thumbnail scene 3"],
   "blocks": [
     {{
       "chapter": "Hook",
-      "narration": "Exact spoken English narration for this block...",
+      "narration": "Exact punchy spoken English narration for this block...",
+      "emotion": "cold determination",
+      "color_palette": "obsidian dark shadows, warm golden rim light, drifting crimson embers",
+      "camera_motion": ["zoom_in", "pan_right", "zoom_out"],
       "image_prompts": [
-        "Beat 1 visual scene...",
-        "Beat 2 visual scene...",
-        "Beat 3 visual scene..."
+        "Wide establishing shot of [specific subject performing specific action], [body language & expression], inside [detailed environment], lit by [specific lighting & colors]",
+        "Extreme close-up of [different subject/object/moment showing emotional reaction], [texture & posture], [background depth], [lighting & shadows]",
+        "Over-the-shoulder dramatic shot of [next concrete story event], [tension & movement], [rich setting details], [color palette & atmosphere]"
       ]
     }}
   ]
 }}"""
 
-    data = client.generate_json(system_prompt, user_prompt, temperature=0.8)
+    data = client.generate_json(system_prompt, user_prompt, temperature=0.82)
     blocks_raw = data.get("blocks") or []
     if not blocks_raw:
         raise ValueError("Gemini returned zero narration blocks for Short.")
@@ -717,6 +823,9 @@ Return EXACTLY this JSON schema:
             narration=clean_text(b.get("narration", "")),
             image_prompts=list(b.get("image_prompts") or []),
             chapter=clean_text(b.get("chapter", "")),
+            emotion=clean_text(b.get("emotion", "")),
+            color_palette=clean_text(b.get("color_palette", "")),
+            camera_motion=list(b.get("camera_motion") or []),
         )
         for i, b in enumerate(blocks_raw)
         if clean_text(b.get("narration", ""))
@@ -802,7 +911,11 @@ Write these chapters now ({expected_blocks} blocks total):
 Strict requirements:
 - Each block MUST be 26 to 34 spoken English words (~11-14 seconds when read aloud).
 - No markdown headers, no stage directions, no "[Narrator]" labels inside "narration".
-- CRITICAL FOR RETENTION: EVERY single block MUST have 3 to 4 DISTINCT sequential "image_prompts" describing evolving visuals that shift every 3-4 seconds in exact sync with the words spoken in that block.
+- EVERY block MUST specify:
+  * "emotion": exact emotional beat (e.g., "shocked realization", "cold determination", "quiet awe").
+  * "color_palette": specific lighting and color atmosphere matching niche & emotion.
+  * "camera_motion": alternating values from ["zoom_in", "zoom_out", "pan_left", "pan_right"] matching image_prompts length.
+  * "image_prompts": 3 to 4 DISTINCT sequential cinematic descriptions (cutting every 3-4 seconds). EACH prompt MUST specify: (1) exact subject & concrete action happening, (2) facial expression/body language, (3) rich detailed environment/background, (4) lighting, shadows & color palette, (5) camera composition (close-up, wide establishing shot, over-the-shoulder, etc.). NEVER repeat generic busts or statues!
 - Keep smooth conversational transitions. {ending_note}
 
 Return EXACTLY this JSON schema:
@@ -812,10 +925,13 @@ Return EXACTLY this JSON schema:
     {{
       "chapter": "Chapter title",
       "narration": "Exact spoken English text (26-34 words)...",
+      "emotion": "shocked realization",
+      "color_palette": "deep navy shadows, crisp emerald glow, warm gold key light",
+      "camera_motion": ["zoom_in", "pan_left", "zoom_out"],
       "image_prompts": [
-        "Beat 1 visual...",
-        "Beat 2 visual...",
-        "Beat 3 visual..."
+        "Beat 1 vivid cinematic scene with subject, action, emotion, environment, lighting, composition...",
+        "Beat 2 vivid cinematic scene...",
+        "Beat 3 vivid cinematic scene..."
       ]
     }}
   ]
@@ -827,7 +943,7 @@ Return EXACTLY this JSON schema:
             min(batch_start + batch_size, len(chapters)),
             len(chapters),
         )
-        batch_data = client.generate_json(system_prompt, batch_prompt, temperature=0.75)
+        batch_data = client.generate_json(system_prompt, batch_prompt, temperature=0.78)
         batch_blocks = batch_data.get("blocks") or []
         if not batch_blocks:
             raise ValueError(f"Gemini returned empty blocks for batch starting at chapter {batch_start + 1}.")
@@ -841,6 +957,9 @@ Return EXACTLY this JSON schema:
                         narration=narr,
                         image_prompts=list(b.get("image_prompts") or []),
                         chapter=clean_text(b.get("chapter", "")),
+                        emotion=clean_text(b.get("emotion", "")),
+                        color_palette=clean_text(b.get("color_palette", "")),
+                        camera_motion=list(b.get("camera_motion") or []),
                     )
                 )
         recap = clean_text(batch_data.get("recap_for_next_batch") or (all_blocks[-1].narration if all_blocks else recap))
@@ -885,8 +1004,12 @@ def _build_plan_from_custom_script(
         )
         beats_count = "3 to 4" if not cfg.is_short else "3 to 5"
 
-        prompt = f"""You are visualizing a custom voiceover script. Do NOT rewrite the narration.
-For EACH numbered narration block below, generate {beats_count} DISTINCT sequential visual "image_prompts" synced to the phrases inside that block (so visuals change every 3-4 seconds).
+        prompt = f"""You are directing visuals for a custom voiceover script. Do NOT rewrite the narration.
+For EACH numbered narration block below, generate:
+- "emotion": exact emotional beat (e.g., "controlled rage", "shocked realization", "cold determination")
+- "color_palette": specific lighting and color palette matching the niche & emotion
+- "camera_motion": alternating values from ["zoom_in", "zoom_out", "pan_left", "pan_right"] matching image_prompts length
+- "image_prompts": {beats_count} DISTINCT sequential cinematic descriptions (cutting every 2.5-3.5 seconds). EACH prompt MUST specify: (1) exact subject & concrete action happening, (2) facial expression/body language, (3) rich detailed environment/background, (4) lighting, shadows & color palette, (5) camera composition (close-up, wide establishing shot, over-the-shoulder, etc.). NEVER repeat generic busts or statues!
 {"Also provide a viral YouTube title, description, tags, and 3 DISTINCT high-CTR thumbnail prompts." if include_meta else ""}
 
 Blocks:
@@ -897,33 +1020,40 @@ Return EXACTLY this JSON schema:
 {meta_schema}  "visual_blocks": [
     {{
       "number": {start + 1},
-      "image_prompts": ["Beat 1...", "Beat 2...", "Beat 3..."]
+      "emotion": "cold determination",
+      "color_palette": "obsidian shadows, warm golden rim light, deep amber highlights",
+      "camera_motion": ["zoom_in", "pan_right", "zoom_out"],
+      "image_prompts": ["Beat 1 vivid cinematic scene...", "Beat 2...", "Beat 3..."]
     }}
   ]
 }}"""
 
-        data = client.generate_json(system_prompt, prompt, temperature=0.7)
+        data = client.generate_json(system_prompt, prompt, temperature=0.72)
         if include_meta:
             title = clean_text(data.get("title") or "Custom Script Video")
             description = clean_text(data.get("description") or "")
             tags = [clean_text(t) for t in (data.get("tags") or []) if clean_text(t)]
             thumb_prompts = list(data.get("thumbnail_prompts") or [])
 
-        visual_map: Dict[int, List[str]] = {}
+        visual_map: Dict[int, Dict[str, Any]] = {}
         for vb in data.get("visual_blocks") or []:
             try:
                 num = int(vb.get("number", -1))
-                visual_map[num] = list(vb.get("image_prompts") or [])
+                visual_map[num] = vb
             except (TypeError, ValueError):
                 continue
 
         for i, text in enumerate(chunk):
             block_num = start + i + 1
+            vb = visual_map.get(block_num, {})
             all_blocks.append(
                 NarrationBlock(
                     index=block_num,
                     narration=text,
-                    image_prompts=visual_map.get(block_num, []),
+                    image_prompts=list(vb.get("image_prompts") or []),
+                    emotion=clean_text(vb.get("emotion", "")),
+                    color_palette=clean_text(vb.get("color_palette", "")),
+                    camera_motion=list(vb.get("camera_motion") or []),
                 )
             )
 
@@ -1176,60 +1306,136 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # ---------------------------------------------------------------------------
-# Step C: Sequential Image & Thumbnail Generation (Pollinations.ai Flux/Turbo)
+# Step C: Dual Free AI Image Engine (Cloudflare Workers AI + Hugging Face)
 # ---------------------------------------------------------------------------
 
-POLLINATIONS_RETRY_BACKOFFS = (5, 10, 15, 20)
-POLLINATIONS_MODELS = ("flux", "turbo")
+_LAPLACIAN_KERNEL = ImageFilter.Kernel(
+    (3, 3),
+    (-1, -1, -1, -1, 8, -1, -1, -1, -1),
+    scale=1,
+    offset=128,
+)
+
+# Subtle dark cinematic chord frequencies (Hz) per niche for synthesized ambient BGM fallback
+NICHE_BGM_CHORDS: Dict[str, Tuple[float, ...]] = {
+    "shorts_stoic_series": (73.42, 110.00, 146.83, 174.61),   # D2 minor drone
+    "psychology": (73.42, 110.00, 130.81, 174.61),            # Dm7 atmospheric pad
+    "finance_all": (82.41, 110.00, 164.81, 220.00),           # A2/E3 sleek focus drone
+    "stickman_history": (98.00, 146.83, 196.00, 246.94),      # G major warm muted pad
+    "shorts_fitness_3d": (65.41, 98.00, 130.81, 164.81),      # C2/G2 deep driving pulse
+}
 
 
-def _deterministic_seed(label: str, attempt: int = 0) -> int:
-    digest = hashlib.sha256(f"{label}:{attempt}".encode("utf-8")).hexdigest()
-    return int(digest[:8], 16) % 2_147_483_647
-
-
-def _validate_and_save_image(raw_bytes: bytes, out_path: Path, width: int, height: int) -> None:
-    from io import BytesIO
-
+def _verify_image_bytes(raw_bytes: bytes) -> None:
     with Image.open(BytesIO(raw_bytes)) as img:
         img.verify()
+
+
+def _image_sharpness_score(raw_bytes: bytes) -> float:
+    """Compute a fast Laplacian-like edge variance sharpness score using Pillow."""
+    with Image.open(BytesIO(raw_bytes)) as img:
+        gray = img.convert("L")
+        gray.thumbnail((512, 512), Image.Resampling.BILINEAR)
+        edges = gray.filter(_LAPLACIAN_KERNEL)
+        variance = float(ImageStat.Stat(edges).var[0])
+    return variance + (len(raw_bytes) / 500_000.0)
+
+
+def _save_fitted_image(raw_bytes: bytes, out_path: Path, width: int, height: int) -> None:
     with Image.open(BytesIO(raw_bytes)) as img:
         rgb = img.convert("RGB")
-        fitted = ImageOps.fit(rgb, (width, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+        fitted = ImageOps.fit(
+            rgb, (width, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5)
+        )
         fitted.save(out_path, format="JPEG", quality=92, optimize=True)
 
 
-def _create_niche_fallback_image(out_path: Path, cfg: Config, seed: int) -> None:
-    """Create a sleek moody niche-colored gradient vignette if remote image host fails permanently."""
-    c1, c2, accent = STYLE_LOCK[cfg.niche]["palette"]
-    w, h = cfg.width, cfg.height
-    rng = random.Random(seed)
+def _simplify_prompt(prompt: str, style_lock: str) -> str:
+    """Shorten a prompt for retry #2 to dodge overly strict filters or prompt length issues."""
+    parts = [p.strip() for p in clean_text(prompt).split(",") if p.strip()]
+    head = ", ".join(parts[:3])[:300]
+    style_short = ", ".join(s.strip() for s in style_lock.split(",")[:3])
+    return f"{head}, {style_short}, cinematic lighting, ultra detailed, no text, no watermark"
 
-    # Low-res gradient upscaled smoothly for speed
-    small_w, small_h = 160, 90 if w > h else 160
-    grad = Image.new("RGB", (small_w, small_h))
-    px = grad.load()
-    for y in range(small_h):
-        ty = y / max(small_h - 1, 1)
-        for x in range(small_w):
-            tx = x / max(small_w - 1, 1)
-            mix = 0.65 * ty + 0.35 * tx
-            r = int(c1[0] * (1 - mix) + c2[0] * mix)
-            g = int(c1[1] * (1 - mix) + c2[1] * mix)
-            b = int(c1[2] * (1 - mix) + c2[2] * mix)
-            px[x, y] = (r, g, b)
 
-    img = grad.resize((w, h), resample=Image.Resampling.BICUBIC)
-    glow = Image.new("RGB", (w, h), (0, 0, 0))
-    draw = ImageDraw.Draw(glow)
-    cx = int(w * rng.uniform(0.35, 0.65))
-    cy = int(h * rng.uniform(0.35, 0.65))
-    radius = int(min(w, h) * 0.42)
-    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=accent)
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=int(min(w, h) * 0.22)))
+def _call_cloudflare_flux(prompt: str, cfg: Config) -> bytes:
+    url = f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{CF_FLUX_MODEL}"
+    headers = {
+        "Authorization": f"Bearer {cfg.cf_api_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {"prompt": prompt[:1800], "steps": 4}
+    resp = requests.post(url, headers=headers, json=payload, timeout=IMAGE_REQUEST_TIMEOUT)
+    if resp.status_code != 200:
+        snippet = resp.text[:300].replace("\n", " ").strip()
+        raise RuntimeError(f"Cloudflare HTTP {resp.status_code}: {snippet}")
+    data = resp.json()
+    if not data.get("success"):
+        raise RuntimeError(f"Cloudflare API error: {data.get('errors')}")
+    b64_img = (data.get("result") or {}).get("image")
+    if not b64_img:
+        raise RuntimeError("Cloudflare response missing result.image base64 payload")
+    raw = base64.b64decode(b64_img)
+    if len(raw) <= 4096:
+        raise ValueError(f"Cloudflare returned tiny image payload ({len(raw)} bytes)")
+    _verify_image_bytes(raw)
+    return raw
 
-    blended = Image.blend(img, glow, alpha=0.28)
-    blended.save(out_path, format="JPEG", quality=90)
+
+def _call_huggingface_flux(prompt: str, cfg: Config) -> bytes:
+    hf_w, hf_h = (1024, 576) if cfg.video_format == "long" else (576, 1024)
+    headers = {
+        "Authorization": f"Bearer {cfg.hf_token}",
+        "Content-Type": "application/json",
+        "Accept": "image/png, image/jpeg, */*",
+    }
+    payload_params = {
+        "inputs": prompt[:1800],
+        "parameters": {"width": hf_w, "height": hf_h, "num_inference_steps": 4},
+    }
+    payload_minimal = {"inputs": prompt[:1800]}
+
+    last_err = "unknown Hugging Face error"
+    for url in (HF_ROUTER_URL, HF_LEGACY_URL):
+        for payload in (payload_params, payload_minimal):
+            resp = requests.post(url, headers=headers, json=payload, timeout=IMAGE_REQUEST_TIMEOUT)
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 4096:
+                _verify_image_bytes(resp.content)
+                return resp.content
+            snippet = resp.text[:300].replace("\n", " ").strip()
+            last_err = f"HuggingFace HTTP {resp.status_code} (ctype='{ctype}'): {snippet}"
+            if resp.status_code in (400, 422) and payload is payload_params:
+                continue
+            if resp.status_code in (404, 410):
+                break
+            raise RuntimeError(last_err)
+    raise RuntimeError(last_err)
+
+
+def _fetch_from_provider(
+    provider: str,
+    prompt: str,
+    cfg: Config,
+    label: str,
+) -> bytes:
+    style_lock = STYLE_LOCK[cfg.niche]["style"]
+    caller = _call_cloudflare_flux if provider == "cloudflare" else _call_huggingface_flux
+    last_err = "unknown error"
+
+    for attempt in range(1, IMAGE_MAX_RETRIES + 1):
+        use_prompt = prompt if attempt == 1 else _simplify_prompt(prompt, style_lock)
+        try:
+            return caller(use_prompt, cfg)
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            log.warning(
+                "  [%s] %s attempt %d/%d FAILED -> %s",
+                label, provider, attempt, IMAGE_MAX_RETRIES, last_err,
+            )
+            if attempt < IMAGE_MAX_RETRIES:
+                time.sleep(1.0)
+    raise RuntimeError(f"{provider} failed after {IMAGE_MAX_RETRIES} attempts: {last_err}")
 
 
 def _fetch_single_image(
@@ -1237,88 +1443,66 @@ def _fetch_single_image(
     out_path: Path,
     cfg: Config,
     label: str,
-    max_attempts: int = 5,
-) -> Tuple[Path, bool]:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; YTAutoEngine/1.0)",
-        "Accept": "image/*",
-    }
-    if cfg.pollinations_api_key:
-        headers["Authorization"] = f"Bearer {cfg.pollinations_api_key}"
+) -> Tuple[Path, str]:
+    """Fetch a crisp watermark-free image using Cloudflare + Hugging Face dual engine."""
+    if cfg.image_mode == "best_of_both" and cfg.has_cloudflare and cfg.has_huggingface:
+        results: Dict[str, bytes] = {}
+        errors: Dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=2) as inner:
+            futures = {
+                inner.submit(_fetch_from_provider, "cloudflare", prompt, cfg, label): "cloudflare",
+                inner.submit(_fetch_from_provider, "huggingface", prompt, cfg, label): "huggingface",
+            }
+            for fut in as_completed(futures):
+                pname = futures[fut]
+                try:
+                    results[pname] = fut.result()
+                except Exception as exc:
+                    errors[pname] = str(exc)
 
-    encoded_prompt = urllib.parse.quote(prompt, safe="")
-    last_error = "unknown error"
-
-    for attempt in range(max_attempts):
-        seed = _deterministic_seed(label, attempt)
-        model_choice = POLLINATIONS_MODELS[attempt % len(POLLINATIONS_MODELS)]
-        params: Dict[str, Any] = {
-            "model": model_choice,
-            "width": cfg.width,
-            "height": cfg.height,
-            "seed": seed,
-            "safe": "true",
-            "enhance": "false",
-            "nologo": "true",
-        }
-        url = f"{POLLINATIONS_BASE_URL}{encoded_prompt}?{urllib.parse.urlencode(params)}"
-        if "nologo=true" not in url:
-            url += "&nologo=true"
-
-        try:
-            resp = requests.get(url, headers=headers, timeout=60)
-            ctype = resp.headers.get("Content-Type", "").lower()
-
-            if resp.status_code != 200:
-                snippet = resp.text[:300].replace("\n", " ").strip()
-                raise RuntimeError(
-                    f"HTTP {resp.status_code} | Content-Type='{ctype}' | "
-                    f"bytes={len(resp.content)} | body='{snippet}'"
-                )
-
-            if not ctype.startswith("image/"):
-                snippet = resp.text[:300].replace("\n", " ").strip()
-                raise ValueError(
-                    f"HTTP {resp.status_code} returned non-image Content-Type='{ctype}' | "
-                    f"bytes={len(resp.content)} | body='{snippet}'"
-                )
-
-            if not resp.content or len(resp.content) <= 4096:
-                raise ValueError(
-                    f"HTTP {resp.status_code} image payload too small ({len(resp.content)} bytes)"
-                )
-
-            _validate_and_save_image(resp.content, out_path, cfg.width, cfg.height)
-            log.info(
-                "  Image [%s] OK (model=%s, attempt=%d/%d, %d bytes, nologo=true)",
-                label, model_choice, attempt + 1, max_attempts, len(resp.content),
+        if not results:
+            raise RuntimeError(
+                f"Image [{label}] FAILED on BOTH providers (best_of_both): {errors}"
             )
-            return out_path, True
-        except Exception as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
-            if attempt < max_attempts - 1:
-                backoff = POLLINATIONS_RETRY_BACKOFFS[
-                    min(attempt, len(POLLINATIONS_RETRY_BACKOFFS) - 1)
-                ]
-                next_model = POLLINATIONS_MODELS[(attempt + 1) % len(POLLINATIONS_MODELS)]
-                log.warning(
-                    "  Image [%s] attempt %d/%d FAILED (model=%s) -> %s. "
-                    "Retrying in %ds with model=%s...",
-                    label, attempt + 1, max_attempts, model_choice, last_error, backoff, next_model,
-                )
-                time.sleep(backoff)
-            else:
-                log.error(
-                    "  Image [%s] attempt %d/%d FAILED (model=%s) -> %s. No retries remaining.",
-                    label, attempt + 1, max_attempts, model_choice, last_error,
-                )
 
-    log.error(
-        "Image [%s] FAILED all %d retries (last error: %s). Falling back to niche-styled gradient frame.",
-        label, max_attempts, last_error,
+        if len(results) == 2:
+            scored = {p: _image_sharpness_score(b) for p, b in results.items()}
+            winner = max(scored, key=scored.get)
+            _save_fitted_image(results[winner], out_path, cfg.width, cfg.height)
+            log.info(
+                "  [%s] best_of_both winner=%s (cf=%.1f, hf=%.1f)",
+                label, winner, scored["cloudflare"], scored["huggingface"],
+            )
+            return out_path, winner
+
+        winner = next(iter(results))
+        _save_fitted_image(results[winner], out_path, cfg.width, cfg.height)
+        log.info("  [%s] best_of_both used %s (other failed: %s)", label, winner, errors)
+        return out_path, winner
+
+    # fast_fallback mode (or single configured provider)
+    providers: List[str] = []
+    if cfg.has_cloudflare:
+        providers.append("cloudflare")
+    if cfg.has_huggingface:
+        providers.append("huggingface")
+
+    errors_list: List[str] = []
+    for pname in providers:
+        try:
+            raw = _fetch_from_provider(pname, prompt, cfg, label)
+            _save_fitted_image(raw, out_path, cfg.width, cfg.height)
+            log.info("  [%s] OK via %s (%d bytes)", label, pname, len(raw))
+            return out_path, pname
+        except Exception as exc:
+            errors_list.append(str(exc))
+            if pname != providers[-1]:
+                log.warning("  [%s] Switching immediately to fallback provider...", label)
+
+    raise RuntimeError(
+        f"Image [{label}] FAILED across all providers ({' | '.join(errors_list)}). "
+        "Refusing to insert blank gradient frame."
     )
-    _create_niche_fallback_image(out_path, cfg, _deterministic_seed(label))
-    return out_path, False
 
 
 def generate_all_images(
@@ -1330,51 +1514,73 @@ def generate_all_images(
     images_dir.mkdir(parents=True, exist_ok=True)
     thumbs_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks: List[Tuple[str, str, Path, int]] = []
-    # 3 thumbnails first
+    tasks: List[Tuple[str, str, Path]] = []
     thumb_paths: List[Path] = []
     for i, t_prompt in enumerate(plan.thumbnail_prompts, start=1):
         tp = thumbs_dir / f"thumbnail_{i}.jpg"
         thumb_paths.append(tp)
-        tasks.append((f"thumb_{i}", t_prompt, tp, 5))
+        tasks.append((f"thumb_{i}", t_prompt, tp))
 
-    # All scene beat images
     for block in plan.blocks:
         block.image_paths = []
         for j, img_prompt in enumerate(block.image_prompts, start=1):
             ip = images_dir / f"b{block.index:04d}_i{j:02d}.jpg"
             block.image_paths.append(ip)
-            tasks.append((f"b{block.index:04d}_i{j:02d}", img_prompt, ip, 5))
+            tasks.append((f"b{block.index:04d}_i{j:02d}", img_prompt, ip))
 
-    delay = cfg.min_request_interval
+    active_providers = []
+    if cfg.has_cloudflare:
+        active_providers.append(f"Cloudflare({CF_FLUX_MODEL})")
+    if cfg.has_huggingface:
+        active_providers.append(f"HuggingFace({HF_FLUX_MODEL})")
+
     log.info(
-        "Step C: Fetching %d images sequentially (%d scene beats + %d thumbnails) at %dx%d "
-        "via Pollinations.ai (flux/turbo, nologo=true, delay=%.1fs, timeout=60s)...",
-        len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths), cfg.width, cfg.height, delay,
+        "Step C: Generating %d images (%d scene beats + %d thumbnails) at %dx%d | "
+        "mode=%s | providers=%s | workers=%d | timeout=%ds | retries=%d",
+        len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths),
+        cfg.width, cfg.height, cfg.image_mode, " -> ".join(active_providers),
+        IMAGE_MAX_WORKERS, IMAGE_REQUEST_TIMEOUT, IMAGE_MAX_RETRIES,
     )
 
-    ok_count = 0
-    fallback_count = 0
+    stats: Dict[str, int] = {"cloudflare": 0, "huggingface": 0}
+    stats_lock = threading.Lock()
+    failures: List[str] = []
+    done_count = 0
 
-    for idx, (label, prompt, out_path, max_tries) in enumerate(tasks, start=1):
-        if idx > 1 and delay > 0:
-            time.sleep(delay)
-        log.info("  [%d/%d] Fetching %s...", idx, len(tasks), label)
-        try:
-            _, ok = _fetch_single_image(prompt, out_path, cfg, label, max_tries)
-            if ok:
-                ok_count += 1
-            else:
-                fallback_count += 1
-        except Exception as exc:
-            fallback_count += 1
-            log.error(
-                "  Unexpected error generating image [%s]: %s: %s. Falling back to niche gradient frame.",
-                label, type(exc).__name__, exc,
-            )
-            _create_niche_fallback_image(out_path, cfg, _deterministic_seed(label))
+    with ThreadPoolExecutor(max_workers=IMAGE_MAX_WORKERS) as pool:
+        future_map = {
+            pool.submit(_fetch_single_image, prompt, out_path, cfg, label): label
+            for label, prompt, out_path in tasks
+        }
+        for future in as_completed(future_map):
+            label = future_map[future]
+            done_count += 1
+            try:
+                _, provider_used = future.result()
+                with stats_lock:
+                    stats[provider_used] = stats.get(provider_used, 0) + 1
+            except Exception as exc:
+                err_msg = f"{label}: {exc}"
+                failures.append(err_msg)
+                log.error("  Image FAILED permanently: %s", err_msg)
 
-    log.info("Step C complete: %d live images, %d fallback frames.", ok_count, fallback_count)
+            if done_count % 5 == 0 or done_count == len(tasks):
+                log.info(
+                    "  Images progress: %d/%d (cf=%d, hf=%d, failed=%d)",
+                    done_count, len(tasks),
+                    stats.get("cloudflare", 0), stats.get("huggingface", 0), len(failures),
+                )
+
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)}/{len(tasks)} images failed across all AI providers "
+            f"(first error: {failures[0]}). No blank fallback frames were used."
+        )
+
+    log.info(
+        "Step C complete: %d/%d crisp watermark-free images (cf=%d, hf=%d).",
+        len(tasks), len(tasks), stats.get("cloudflare", 0), stats.get("huggingface", 0),
+    )
     return thumb_paths
 
 
@@ -1422,6 +1628,47 @@ def _distribute_frames(total_frames: int, n_images: int) -> List[int]:
     return [base + (1 if i < rem else 0) for i in range(n_images)]
 
 
+def prepare_ambient_bgm(cfg: Config, work_dir: Path) -> Path:
+    """Use repo/configured bgm.mp3 if present, otherwise synthesize a subtle dark cinematic ambient drone."""
+    script_dir = Path(__file__).resolve().parent
+    candidates = [
+        cfg.bgm_path,
+        script_dir / "bgm.mp3",
+        script_dir / "assets" / "bgm.mp3",
+    ]
+    for cand in candidates:
+        if cand and cand.is_file() and cand.stat().st_size > 1024:
+            log.info("  Using background music asset: %s", cand.name)
+            return cand
+
+    bgm_out = work_dir / "bgm_ambient.wav"
+    freqs = NICHE_BGM_CHORDS.get(cfg.niche, NICHE_BGM_CHORDS["shorts_stoic_series"])
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for f in freqs:
+        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency={f}:sample_rate=44100:duration=30"])
+
+    # Soft harmonic ambient bed with slow breathing tremolo & warm stereo echo
+    mix_inputs = "".join(f"[{i}:a]" for i in range(len(freqs)))
+    fc = (
+        f"{mix_inputs}amix=inputs={len(freqs)}:duration=shortest:normalize=0,"
+        "lowpass=f=680,highpass=f=45,"
+        "tremolo=f=0.16:d=0.35,"
+        "aformat=channel_layouts=stereo,"
+        "aecho=0.8:0.88:70|110:0.25|0.18,"
+        "volume=0.55[bgm]"
+    )
+    cmd.extend([
+        "-filter_complex", fc,
+        "-map", "[bgm]",
+        "-ar", "44100",
+        "-ac", "2",
+        str(bgm_out),
+    ])
+    run_cmd(cmd, label="ffmpeg synthesize ambient bgm")
+    log.info("  Synthesized dark cinematic ambient BGM drone (%s, 30s seamless loop)", cfg.niche)
+    return bgm_out
+
+
 def assemble_video(
     cfg: Config,
     plan: VideoPlan,
@@ -1448,7 +1695,10 @@ def assemble_video(
 
         for idx, (img_path, n_frames) in enumerate(zip(block.image_paths, frame_allocs)):
             cmd.extend(["-i", str(img_path)])
-            effect = KEN_BURNS_EFFECTS[global_img_idx % len(KEN_BURNS_EFFECTS)]
+            if idx < len(block.camera_motion) and block.camera_motion[idx] in KEN_BURNS_EFFECTS:
+                effect = block.camera_motion[idx]
+            else:
+                effect = KEN_BURNS_EFFECTS[global_img_idx % len(KEN_BURNS_EFFECTS)]
             global_img_idx += 1
             kb = _build_ken_burns_expr(effect, n_frames, cfg.width, cfg.height)
             filter_parts.append(f"[{idx}:v]{kb}[v{idx}]")
@@ -1506,29 +1756,48 @@ def assemble_video(
         label="ffmpeg concat segments",
     )
 
+    merged_dur = probe_duration(merged_path)
+    bgm_path = prepare_ambient_bgm(cfg, segments_dir.parent)
+    fade_out_start = max(0.0, merged_dur - BGM_FADE_OUT_SEC)
+    bgm_audio_filter = (
+        f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
+        f"atrim=0:{merged_dur:.4f},asetpts=PTS-STARTPTS,"
+        f"volume={BGM_VOLUME:.2f},"
+        f"afade=t=in:st=0:d={BGM_FADE_IN_SEC:.1f},"
+        f"afade=t=out:st={fade_out_start:.3f}:d={BGM_FADE_OUT_SEC:.1f}[bgm];"
+        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        "alimiter=limit=0.95[aout]"
+    )
+
     # Always write global synced SRT & ASS using exact measured segment durations
     cues = group_word_timings_into_cues(plan.blocks, cfg.is_short)
     write_srt_and_ass(cues, srt_path, ass_path, cfg)
 
     if cfg.subtitles and cues:
-        log.info("Burning dynamic stylized subtitles into final video...")
-        # Run with cwd=output_dir using bare filename so libass never trips on colons/spaces
+        log.info("Burning dynamic subtitles + mixing ambient BGM (vol=%.2f, fade 1.5s/2s)...", BGM_VOLUME)
         sub_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(merged_path),
-            "-vf", f"ass={ass_path.name}",
+            "-stream_loop", "-1", "-i", str(bgm_path),
+            "-filter_complex", f"[0:v]ass={ass_path.name}[vout];{bgm_audio_filter}",
+            "-map", "[vout]",
+            "-map", "[aout]",
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "22" if cfg.is_short else "23",
             "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
+            "-c:a", "aac",
+            "-b:a", "160k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-shortest",
             "-movflags", "+faststart",
             str(final_video_path),
         ]
         try:
-            run_cmd(sub_cmd, cwd=ass_path.parent, label="ffmpeg burn ass subtitles")
+            run_cmd(sub_cmd, cwd=ass_path.parent, label="ffmpeg burn ass subtitles + bgm")
         except Exception as exc:
-            log.warning("ASS subtitle burn failed (%s); falling back to FFmpeg SRT subtitles filter...", exc)
+            log.warning("ASS subtitle burn failed (%s); falling back to FFmpeg SRT filter + BGM...", exc)
             font_size = 12 if cfg.is_short else 15
             margin_v = 66 if cfg.is_short else 22
             primary = "&H0000EAFF" if cfg.is_short else "&H00FFFFFF"
@@ -1541,18 +1810,43 @@ def assemble_video(
             srt_cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(merged_path),
-                "-vf", f"subtitles={srt_path.name}:force_style='{force_style}'",
+                "-stream_loop", "-1", "-i", str(bgm_path),
+                "-filter_complex",
+                f"[0:v]subtitles={srt_path.name}:force_style='{force_style}'[vout];{bgm_audio_filter}",
+                "-map", "[vout]",
+                "-map", "[aout]",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-crf", "22" if cfg.is_short else "23",
                 "-pix_fmt", "yuv420p",
-                "-c:a", "copy",
+                "-c:a", "aac",
+                "-b:a", "160k",
+                "-ar", "44100",
+                "-ac", "2",
+                "-shortest",
                 "-movflags", "+faststart",
                 str(final_video_path),
             ]
-            run_cmd(srt_cmd, cwd=srt_path.parent, label="ffmpeg burn srt subtitles")
+            run_cmd(srt_cmd, cwd=srt_path.parent, label="ffmpeg burn srt subtitles + bgm")
     else:
-        shutil.copy2(merged_path, final_video_path)
+        log.info("Mixing ambient BGM (vol=%.2f, fade 1.5s/2s) with stream-copied video...", BGM_VOLUME)
+        mix_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(merged_path),
+            "-stream_loop", "-1", "-i", str(bgm_path),
+            "-filter_complex", bgm_audio_filter,
+            "-map", "0:v",
+            "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "160k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(final_video_path),
+        ]
+        run_cmd(mix_cmd, label="ffmpeg mix ambient bgm")
 
     final_duration = probe_duration(final_video_path)
     size_mb = final_video_path.stat().st_size / (1024 * 1024)
@@ -1792,6 +2086,7 @@ def save_plan_artifacts(cfg: Config, plan: VideoPlan, duration_sec: float, final
         "niche": cfg.niche,
         "mode": cfg.mode,
         "format": cfg.video_format,
+        "image_mode": cfg.image_mode,
         "voice": cfg.voice,
         "subtitles": cfg.subtitles,
         "duration_seconds": round(duration_sec, 2),
@@ -1801,6 +2096,9 @@ def save_plan_artifacts(cfg: Config, plan: VideoPlan, duration_sec: float, final
             {
                 "index": b.index,
                 "chapter": b.chapter,
+                "emotion": b.emotion,
+                "color_palette": b.color_palette,
+                "camera_motion": b.camera_motion,
                 "narration": b.narration,
                 "duration_seconds": round(b.duration, 2),
                 "image_prompts": b.image_prompts,
@@ -1828,8 +2126,9 @@ def main() -> int:
     log.info("=" * 68)
     log.info("YouTube Automated Video Generation Engine")
     log.info(
-        "NICHE=%s | MODE=%s | FORMAT=%s (%dx%d) | VOICE=%s | SUBTITLES=%s",
-        cfg.niche, cfg.mode, cfg.video_format, cfg.width, cfg.height, cfg.voice, cfg.subtitles,
+        "NICHE=%s | MODE=%s | FORMAT=%s (%dx%d) | IMAGE_MODE=%s | VOICE=%s | SUBTITLES=%s",
+        cfg.niche, cfg.mode, cfg.video_format, cfg.width, cfg.height,
+        cfg.image_mode, cfg.voice, cfg.subtitles,
     )
     log.info("=" * 68)
 
