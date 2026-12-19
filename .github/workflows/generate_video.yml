@@ -1,0 +1,113 @@
+name: Generate YouTube Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      niche:
+        description: "Content niche & visual STYLE_LOCK"
+        required: true
+        type: choice
+        default: "finance_all"
+        options:
+          - finance_all
+          - psychology
+          - stickman_history
+          - shorts_fitness_3d
+          - shorts_stoic_series
+      mode:
+        description: "Script mode (auto generates script; custom_script keeps your exact text)"
+        required: true
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - custom_script
+      format:
+        description: "Video format (long = 16:9 8-12 min, short = 9:16 45-60s)"
+        required: true
+        type: choice
+        default: "short"
+        options:
+          - short
+          - long
+      topic:
+        description: "Video topic (or full custom script text when mode=custom_script)"
+        required: true
+        type: string
+      voice:
+        description: "Edge-TTS English voice name"
+        required: false
+        type: string
+        default: "en-US-ChristopherNeural"
+      subtitles:
+        description: "Burn dynamic stylized English subtitles into the video"
+        required: true
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
+      chat_id:
+        description: "Telegram chat ID to receive thumbnails and final video"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    name: Build & Deliver Video
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg & fonts for subtitle rendering
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core fonts-liberation
+          ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate video & deliver to Telegram
+        env:
+          NICHE: ${{ github.event.inputs.niche }}
+          MODE: ${{ github.event.inputs.mode }}
+          FORMAT: ${{ github.event.inputs.format }}
+          TOPIC: ${{ github.event.inputs.topic }}
+          VOICE: ${{ github.event.inputs.voice }}
+          SUBTITLES: ${{ github.event.inputs.subtitles }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+        run: python generate_video.py
+
+      - name: Upload generated video & assets as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: youtube-video-${{ github.event.inputs.niche }}-${{ github.event.inputs.format }}-${{ github.run_number }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            output/final_video.mp4
+            output/thumbnails/*.jpg
+            output/subtitles.srt
+            output/subtitles.ass
+            output/script.json
+            output/metadata.txt
