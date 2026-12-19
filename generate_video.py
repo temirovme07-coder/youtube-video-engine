@@ -73,6 +73,8 @@ VALID_IMAGE_MODES = ("fast_fallback", "best_of_both")
 BGM_VOLUME = 0.14
 BGM_FADE_IN_SEC = 1.5
 BGM_FADE_OUT_SEC = 2.0
+SFX_VOLUME = 0.22
+HOOK_FAST_WINDOW_SEC = 3.5
 
 VALID_NICHES = (
     "finance_all",
@@ -1194,45 +1196,53 @@ def generate_voiceovers(cfg: Config, plan: VideoPlan, audio_dir: Path) -> None:
 def group_word_timings_into_cues(
     blocks: List[NarrationBlock],
     is_short: bool,
-) -> List[Tuple[float, float, str]]:
-    """Group WordBoundary events into punchy, high-retention phrase cues synced to segment offsets."""
+) -> List[Dict[str, Any]]:
+    """Group WordBoundary events into punchy phrase cues preserving exact per-word timings."""
     max_words = 3 if is_short else 6
-    max_chars = 22 if is_short else 42
+    max_chars = 20 if is_short else 42
     max_gap = 0.35
 
-    cues: List[Tuple[float, float, str]] = []
+    cues: List[Dict[str, Any]] = []
     global_offset = 0.0
 
     for block in blocks:
         seg_len = block.segment_duration if block.segment_duration > 0 else block.duration
         words = block.word_timings or fallback_word_timings(block.narration, block.duration)
-        phrase: List[str] = []
-        phrase_start = 0.0
-        phrase_end = 0.0
+        phrase: List[Tuple[float, float, str]] = []
 
         def flush() -> None:
             nonlocal phrase
             if not phrase:
                 return
-            text = clean_text(" ".join(phrase))
+            text = clean_text(" ".join(w[2] for w in phrase))
             if text:
-                start_t = global_offset + max(0.0, phrase_start)
-                end_t = global_offset + min(seg_len, max(phrase_start + 0.12, phrase_end))
+                start_t = global_offset + max(0.0, phrase[0][0])
+                end_t = global_offset + min(seg_len, max(phrase[0][0] + 0.12, phrase[-1][1]))
                 if end_t > start_t:
-                    cues.append((start_t, end_t, text))
+                    global_words = [
+                        (
+                            global_offset + max(0.0, ws),
+                            global_offset + min(seg_len, max(ws + 0.05, we)),
+                            wt,
+                        )
+                        for ws, we, wt in phrase
+                    ]
+                    cues.append({
+                        "start": start_t,
+                        "end": end_t,
+                        "text": text,
+                        "words": global_words,
+                    })
             phrase = []
 
         for w_start, w_end, w_text in words:
             if not w_text:
                 continue
-            projected_len = len(" ".join(phrase + [w_text]))
-            gap = (w_start - phrase_end) if phrase else 0.0
+            projected_len = len(" ".join([p[2] for p in phrase] + [w_text]))
+            gap = (w_start - phrase[-1][1]) if phrase else 0.0
             if phrase and (len(phrase) >= max_words or projected_len > max_chars or gap > max_gap):
                 flush()
-            if not phrase:
-                phrase_start = w_start
-            phrase.append(w_text)
-            phrase_end = w_end
+            phrase.append((w_start, w_end, w_text))
             if w_text.endswith((".", "!", "?", ";", ":")):
                 flush()
 
@@ -1240,45 +1250,61 @@ def group_word_timings_into_cues(
         global_offset += seg_len
 
     # Ensure non-overlapping monotonically ordered cues
-    cleaned_cues: List[Tuple[float, float, str]] = []
-    for start_t, end_t, text in cues:
-        if cleaned_cues and start_t < cleaned_cues[-1][1]:
-            prev_s, _, prev_t = cleaned_cues[-1]
-            cleaned_cues[-1] = (prev_s, max(prev_s + 0.08, start_t - 0.01), prev_t)
-        cleaned_cues.append((start_t, max(start_t + 0.1, end_t), text))
+    cleaned_cues: List[Dict[str, Any]] = []
+    for cue in cues:
+        start_t = cue["start"]
+        end_t = max(start_t + 0.12, cue["end"])
+        if cleaned_cues and start_t < cleaned_cues[-1]["end"]:
+            prev = cleaned_cues[-1]
+            prev["end"] = max(prev["start"] + 0.08, start_t - 0.01)
+        cleaned_cues.append({
+            "start": start_t,
+            "end": end_t,
+            "text": cue["text"],
+            "words": cue["words"],
+        })
     return cleaned_cues
 
 
+def _escape_ass_text(text: str) -> str:
+    return text.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
 def write_srt_and_ass(
-    cues: List[Tuple[float, float, str]],
+    cues: List[Dict[str, Any]],
     srt_path: Path,
     ass_path: Path,
     cfg: Config,
 ) -> None:
-    """Write standard .srt and pixel-accurate stylized .ass matching video resolution."""
+    """Write standard .srt and viral active-word-highlight pop .ass matching native resolution."""
     srt_lines: List[str] = []
-    for idx, (s, e, text) in enumerate(cues, start=1):
-        srt_lines.append(f"{idx}\n{format_srt_timestamp(s)} --> {format_srt_timestamp(e)}\n{text}\n")
+    for idx, cue in enumerate(cues, start=1):
+        srt_lines.append(
+            f"{idx}\n{format_srt_timestamp(cue['start'])} --> {format_srt_timestamp(cue['end'])}\n{cue['text']}\n"
+        )
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
 
-    # Pixel-accurate ASS style using video's native PlayResX x PlayResY
+    # Pixel-accurate ASS styling using native PlayResX x PlayResY
+    # ASS colors use &HAABBGGRR& — gold-yellow (#FFD700) = &H0000D7FF&, white = &H00FFFFFF&
+    highlight_color = r"&H0000D7FF&"
+    base_color = r"&H00FFFFFF&"
     if cfg.is_short:
-        font_size = 78
-        outline = 7
-        shadow = 3
-        margin_v = 420  # Safely above YouTube Shorts UI chrome
-        margin_lr = 70
-        primary_color = "&H0000EAFF"  # Vibrant retention yellow-gold (ASS uses &HAABBGGRR)
+        font_size = 84
+        outline = 8
+        shadow = 4
+        margin_v = 680  # Centered slightly below exact vertical midpoint (y~1190 on 1920h)
+        margin_lr = 60
+        pop_tag = r"\fscx110\fscy110\t(0,110,\fscx100\fscy100)"
     else:
-        font_size = 56
+        font_size = 58
         outline = 5
-        shadow = 2
-        margin_v = 85
+        shadow = 3
+        margin_v = 115
         margin_lr = 120
-        primary_color = "&H00FFFFFF"  # Crisp bright white
+        pop_tag = r"\fscx108\fscy108\t(0,100,\fscx100\fscy100)"
 
     ass_header = f"""[Script Info]
-Title: Generated YouTube Subtitles
+Title: Generated YouTube Subtitles (Dynamic Word Highlight)
 ScriptType: v4.00+
 WrapStyle: 0
 ScaledBorderAndShadow: yes
@@ -1288,23 +1314,58 @@ PlayResY: {cfg.height}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,{font_size},{primary_color},&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1
+Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,&H0000D7FF,&H00000000,&H96000000,-1,0,0,0,100,100,1.5,0,1,{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events: List[str] = []
-    for s, e, text in cues:
-        display = text.upper() if cfg.is_short else text
-        safe = display.replace("{", "(").replace("}", ")").replace("\n", " ")
-        # Subtle snappy pop-in fade for Shorts feel
-        anim = r"{\fad(40,40)\fscx106\fscy106\t(0,90,\fscx100\fscy100)}" if cfg.is_short else r"{\fad(60,60)}"
-        events.append(
-            f"Dialogue: 0,{format_ass_timestamp(s)},{format_ass_timestamp(e)},Default,,0,0,0,,{anim}{safe}"
-        )
+    for cue in cues:
+        cue_start = cue["start"]
+        cue_end = cue["end"]
+        raw_words = cue.get("words") or []
+        if not raw_words:
+            display = _escape_ass_text(cue["text"].upper() if cfg.is_short else cue["text"])
+            events.append(
+                f"Dialogue: 0,{format_ass_timestamp(cue_start)},{format_ass_timestamp(cue_end)},"
+                f"Default,,0,0,0,,{{{pop_tag}}}{display}"
+            )
+            continue
+
+        # Emit one contiguous Dialogue event per spoken word with active gold-yellow highlight + pop
+        n_words = len(raw_words)
+        for active_idx, (w_start, w_end, _) in enumerate(raw_words):
+            ev_start = cue_start if active_idx == 0 else max(cue_start, w_start)
+            if active_idx < n_words - 1:
+                next_ws = raw_words[active_idx + 1][0]
+                ev_end = min(cue_end, max(ev_start + 0.04, next_ws))
+            else:
+                ev_end = max(ev_start + 0.04, cue_end)
+
+            if ev_end <= ev_start:
+                continue
+
+            parts: List[str] = []
+            for j, (_, _, wt) in enumerate(raw_words):
+                shown = _escape_ass_text(wt.upper() if cfg.is_short else wt)
+                if j == active_idx:
+                    parts.append(
+                        f"{{\\c{highlight_color}{pop_tag}}}{shown}{{\\c{base_color}\\fscx100\\fscy100}}"
+                    )
+                else:
+                    parts.append(f"{{\\c{base_color}\\fscx100\\fscy100}}{shown}")
+
+            line_text = " ".join(parts)
+            events.append(
+                f"Dialogue: 0,{format_ass_timestamp(ev_start)},{format_ass_timestamp(ev_end)},"
+                f"Default,,0,0,0,,{line_text}"
+            )
 
     ass_path.write_text(ass_header + "\n".join(events) + "\n", encoding="utf-8")
-    log.info("Wrote %d dynamic subtitle cues -> %s & %s", len(cues), srt_path.name, ass_path.name)
+    log.info(
+        "Wrote %d phrase cues (%d word-highlight ASS events) -> %s & %s",
+        len(cues), len(events), srt_path.name, ass_path.name,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1591,30 +1652,44 @@ def generate_all_images(
 # ---------------------------------------------------------------------------
 
 
-def _build_ken_burns_expr(effect: str, frames: int, width: int, height: int) -> str:
+def _build_ken_burns_expr(
+    effect: str,
+    frames: int,
+    width: int,
+    height: int,
+    is_hook: bool = False,
+) -> str:
     denom = max(frames, 1)
     # Oversample before zoompan to prevent integer stair-step jitter
-    up_w = int(width * 1.35)
-    up_h = int(height * 1.35)
-    # Make even
+    up_w = int(width * 1.40)
+    up_h = int(height * 1.40)
     up_w += up_w % 2
     up_h += up_h % 2
 
+    # Punchier hook zoom (1.0 -> 1.22) and stronger dynamic motion (1.0 -> 1.16)
+    zoom_delta = 0.22 if is_hook else 0.16
+    pan_zoom = 1.22 if is_hook else 1.16
+    ease_out = f"(1-(1-on/{denom})*(1-on/{denom}))"
+
     if effect == "zoom_in":
-        z = f"1+0.15*on/{denom}"
+        # Snap zoom-in using quadratic ease-out (fast initial punch, smooth settle)
+        z = f"1+{zoom_delta:.2f}*{ease_out}"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif effect == "zoom_out":
-        z = f"1.15-0.15*on/{denom}"
+        # Smooth pull-back zoom-out
+        z = f"{1.0 + zoom_delta:.2f}-{zoom_delta:.2f}*on/{denom}"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif effect == "pan_right":
-        z = "1.14"
-        x = f"(iw-iw/zoom)*on/{denom}"
+        # Fast horizontal pan left -> right across oversampled frame
+        z = f"{pan_zoom:.2f}"
+        x = f"(iw-iw/zoom)*{ease_out}"
         y = "ih/2-(ih/zoom/2)"
     else:  # pan_left
-        z = "1.14"
-        x = f"(iw-iw/zoom)*(1-on/{denom})"
+        # Fast horizontal pan right -> left across oversampled frame
+        z = f"{pan_zoom:.2f}"
+        x = f"(iw-iw/zoom)*(1-{ease_out})"
         y = "ih/2-(ih/zoom/2)"
 
     return (
@@ -1625,9 +1700,178 @@ def _build_ken_burns_expr(effect: str, frames: int, width: int, height: int) -> 
     )
 
 
-def _distribute_frames(total_frames: int, n_images: int) -> List[int]:
+def _distribute_frames(total_frames: int, n_images: int, is_hook_block: bool = False) -> List[int]:
+    """Allocate frames evenly, except accelerate the first ~3s hook to ~1.5-2.0s per cut."""
+    if n_images <= 0:
+        return []
+    if n_images == 1:
+        return [total_frames]
+
+    if is_hook_block and total_frames >= int(4.8 * FPS):
+        min_clip = int(0.5 * FPS)
+        allocs: List[int] = []
+        remaining = total_frames
+
+        # First image: fast ~1.6s hook punch
+        hook_1 = min(int(1.6 * FPS), max(min_clip, remaining // max(n_images, 2)))
+        allocs.append(hook_1)
+        remaining -= hook_1
+
+        if n_images >= 4:
+            # Second image: fast ~1.8s follow-up cut so the entire 3.4s hook moves rapidly
+            hook_2 = min(int(1.8 * FPS), max(min_clip, remaining // (n_images - 1)))
+            allocs.append(hook_2)
+            remaining -= hook_2
+        elif n_images == 3:
+            hook_2 = min(int(1.9 * FPS), max(min_clip, int(remaining * 0.42)))
+            allocs.append(hook_2)
+            remaining -= hook_2
+
+        rest_n = n_images - len(allocs)
+        base, rem = divmod(remaining, rest_n)
+        allocs.extend(base + (1 if i < rem else 0) for i in range(rest_n))
+        return allocs
+
     base, rem = divmod(total_frames, n_images)
     return [base + (1 if i < rem else 0) for i in range(n_images)]
+
+
+def prepare_sfx_assets(work_dir: Path) -> Tuple[Path, Path]:
+    """Synthesize clean procedural bass boom & cinematic whoosh WAV assets via FFmpeg."""
+    boom_path = work_dir / "sfx_boom.wav"
+    whoosh_path = work_dir / "sfx_whoosh.wav"
+
+    # Deep pitch-dropping sub bass boom (64 Hz -> 38 Hz exponential drop)
+    try:
+        run_cmd(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi",
+                "-i", "aevalsrc=0.92*exp(-4.2*t)*sin(2*PI*(38*t+26*(1-exp(-9*t))/9)):s=44100:d=0.9",
+                "-af", "lowpass=f=185,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.008,afade=t=out:st=0.58:d=0.32",
+                "-ar", "44100",
+                "-ac", "2",
+                str(boom_path),
+            ],
+            label="ffmpeg synthesize sfx boom",
+        )
+    except Exception as exc:
+        log.warning("aevalsrc boom failed (%s); using layered sine boom fallback...", exc)
+        run_cmd(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=50:sample_rate=44100:duration=0.9",
+                "-f", "lavfi", "-i", "sine=frequency=96:sample_rate=44100:duration=0.28",
+                "-filter_complex",
+                "[0:a]afade=t=in:st=0:d=0.01,afade=t=out:st=0.1:d=0.8[sub];"
+                "[1:a]volume=0.55,afade=t=out:st=0.02:d=0.26[punch];"
+                "[sub][punch]amix=inputs=2:duration=first:normalize=0,lowpass=f=190,aformat=channel_layouts=stereo[out]",
+                "-map", "[out]",
+                "-ar", "44100",
+                "-ac", "2",
+                str(boom_path),
+            ],
+            label="ffmpeg synthesize sfx boom fallback",
+        )
+
+    # Crisp airy transition whoosh shaped from pink noise
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.72:sample_rate=44100:duration=0.45",
+            "-af",
+            "bandpass=f=900:width_type=h:w=1400,aformat=channel_layouts=stereo,"
+            "afade=t=in:st=0:d=0.16:curve=esin,afade=t=out:st=0.16:d=0.29:curve=esin,volume=0.88",
+            "-ar", "44100",
+            "-ac", "2",
+            str(whoosh_path),
+        ],
+        label="ffmpeg synthesize sfx whoosh",
+    )
+    log.info("  Synthesized procedural SFX assets (sfx_boom.wav, sfx_whoosh.wav)")
+    return boom_path, whoosh_path
+
+
+def build_sfx_track(
+    work_dir: Path,
+    total_duration: float,
+    boom_times: List[float],
+    whoosh_times: List[float],
+    is_short: bool,
+) -> Path:
+    """Place bass hits & whooshes at exact transition timestamps into a single balanced SFX track."""
+    boom_path, whoosh_path = prepare_sfx_assets(work_dir)
+    sfx_out = work_dir / "sfx_track.wav"
+
+    # Cap & de-clutter events so SFX punch without ever crowding the voiceover
+    max_booms = 10 if is_short else 18
+    max_whooshes = 14 if is_short else 24
+
+    clean_booms: List[float] = []
+    for t in sorted(boom_times):
+        if 0.0 <= t < max(0.0, total_duration - 0.35):
+            if not clean_booms or (t - clean_booms[-1]) >= 3.5:
+                clean_booms.append(t)
+        if len(clean_booms) >= max_booms:
+            break
+
+    clean_whooshes: List[float] = []
+    for t in sorted(whoosh_times):
+        if 0.4 <= t < max(0.4, total_duration - 0.3):
+            if any(abs(t - b) < 0.8 for b in clean_booms):
+                continue
+            if not clean_whooshes or (t - clean_whooshes[-1]) >= 2.2:
+                clean_whooshes.append(t)
+        if len(clean_whooshes) >= max_whooshes:
+            break
+
+    events: List[Tuple[str, float, Path]] = []
+    for t in clean_booms:
+        events.append(("boom", t, boom_path))
+    for t in clean_whooshes:
+        events.append(("whoosh", t, whoosh_path))
+
+    cmd: List[str] = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo:d={total_duration:.4f}",
+    ]
+    filter_parts: List[str] = []
+    mix_labels: List[str] = ["[0:a]"]
+
+    for idx, (kind, ts, asset_path) in enumerate(events, start=1):
+        cmd.extend(["-i", str(asset_path)])
+        delay_ms = max(0, int(round(ts * 1000)))
+        gain = 1.0 if kind == "boom" else 0.72
+        if delay_ms > 0:
+            filter_parts.append(
+                f"[{idx}:a]volume={gain:.2f},adelay={delay_ms}|{delay_ms}[s{idx}]"
+            )
+        else:
+            filter_parts.append(f"[{idx}:a]volume={gain:.2f}[s{idx}]")
+        mix_labels.append(f"[s{idx}]")
+
+    if events:
+        filter_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:"
+            f"dropout_transition=0:normalize=0,volume={SFX_VOLUME:.2f},alimiter=limit=0.95[sfxout]"
+        )
+    else:
+        filter_parts.append("[0:a]anull[sfxout]")
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[sfxout]",
+        "-t", f"{total_duration:.4f}",
+        "-ar", "44100",
+        "-ac", "2",
+        str(sfx_out),
+    ])
+    run_cmd(cmd, label="ffmpeg build sfx track")
+    log.info(
+        "  Built SFX track: %d bass boom(s), %d whoosh(es) at vol=%.2f",
+        len(clean_booms), len(clean_whooshes), SFX_VOLUME,
+    )
+    return sfx_out
 
 
 def prepare_ambient_bgm(cfg: Config, work_dir: Path) -> Path:
@@ -1679,21 +1923,44 @@ def assemble_video(
     srt_path: Path,
     ass_path: Path,
 ) -> float:
-    log.info("Step D: Assembling Ken Burns segments with FFmpeg (%dx%d @ %dfps)...", cfg.width, cfg.height, FPS)
+    log.info(
+        "Step D: Assembling dynamic Ken Burns segments + film grain/vignette (%dx%d @ %dfps)...",
+        cfg.width, cfg.height, FPS,
+    )
     segments_dir.mkdir(parents=True, exist_ok=True)
     global_img_idx = 0
+    timeline_cursor = 0.0
+    boom_times: List[float] = [0.0]  # Deep bass hit right on the 0.0s hook
+    whoosh_times: List[float] = []
+    prev_chapter = ""
 
     for block in plan.blocks:
         if not block.audio_path or not block.image_paths:
             raise RuntimeError(f"Block {block.index} missing audio or images.")
 
+        is_hook_block = block.index == 1
         total_frames = max(len(block.image_paths) * 15, int(round(block.duration * FPS)))
-        frame_allocs = _distribute_frames(total_frames, len(block.image_paths))
+        frame_allocs = _distribute_frames(total_frames, len(block.image_paths), is_hook_block=is_hook_block)
         seg_duration = total_frames / float(FPS)
+
+        # Schedule subtle booms on major scene/chapter transitions and whooshes on dramatic cuts
+        if block.index > 1:
+            chapter_changed = bool(block.chapter and block.chapter != prev_chapter)
+            is_major_beat = (
+                chapter_changed
+                or (cfg.is_short and block.index % 2 == 1)
+                or (not cfg.is_short and block.index % 4 == 1)
+            )
+            if is_major_beat:
+                boom_times.append(timeline_cursor)
+            else:
+                whoosh_times.append(timeline_cursor)
+        prev_chapter = block.chapter
 
         cmd: List[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         filter_parts: List[str] = []
         concat_inputs: List[str] = []
+        clip_cursor = timeline_cursor
 
         for idx, (img_path, n_frames) in enumerate(zip(block.image_paths, frame_allocs)):
             cmd.extend(["-i", str(img_path)])
@@ -1701,15 +1968,24 @@ def assemble_video(
                 effect = block.camera_motion[idx]
             else:
                 effect = KEN_BURNS_EFFECTS[global_img_idx % len(KEN_BURNS_EFFECTS)]
-            global_img_idx += 1
-            kb = _build_ken_burns_expr(effect, n_frames, cfg.width, cfg.height)
+            is_hook_clip = clip_cursor < HOOK_FAST_WINDOW_SEC
+            kb = _build_ken_burns_expr(effect, n_frames, cfg.width, cfg.height, is_hook=is_hook_clip)
             filter_parts.append(f"[{idx}:v]{kb}[v{idx}]")
             concat_inputs.append(f"[v{idx}]")
+
+            if idx > 0 and (global_img_idx % 2 == 1 or is_hook_clip):
+                # Slight anticipation before the visual cut
+                whoosh_times.append(max(0.4, clip_cursor - 0.12))
+
+            clip_cursor += n_frames / float(FPS)
+            global_img_idx += 1
 
         audio_input_idx = len(block.image_paths)
         cmd.extend(["-i", str(block.audio_path)])
 
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(block.image_paths)}:v=1:a=0[vout]")
+        # Subtle film grain, cinematic vignette & contrast enhancement on every frame
+        grade = "eq=contrast=1.06:saturation=1.08:brightness=-0.01,vignette=PI/4.8,noise=alls=7:allf=t+u"
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(block.image_paths)}:v=1:a=0,{grade}[vout]")
         filter_parts.append(f"[{audio_input_idx}:a]aresample=44100,aformat=channel_layouts=stereo,apad[aout]")
 
         seg_path = segments_dir / f"seg_{block.index:04d}.mp4"
@@ -1733,6 +2009,7 @@ def assemble_video(
 
         block.segment_path = seg_path
         block.segment_duration = probe_duration(seg_path)
+        timeline_cursor += block.segment_duration
 
         if block.index % 10 == 0 or block.index == len(plan.blocks):
             log.info("  Rendered %d/%d video segments", block.index, len(plan.blocks))
@@ -1760,28 +2037,36 @@ def assemble_video(
 
     merged_dur = probe_duration(merged_path)
     bgm_path = prepare_ambient_bgm(cfg, segments_dir.parent)
+    sfx_path = build_sfx_track(segments_dir.parent, merged_dur, boom_times, whoosh_times, cfg.is_short)
     fade_out_start = max(0.0, merged_dur - BGM_FADE_OUT_SEC)
-    bgm_audio_filter = (
+    # 3-layer mix: untouched Edge-TTS voiceover (100%) + ambient BGM (14%) + procedural SFX (22%)
+    audio_mix_filter = (
         f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
         f"atrim=0:{merged_dur:.4f},asetpts=PTS-STARTPTS,"
         f"volume={BGM_VOLUME:.2f},"
         f"afade=t=in:st=0:d={BGM_FADE_IN_SEC:.1f},"
         f"afade=t=out:st={fade_out_start:.3f}:d={BGM_FADE_OUT_SEC:.1f}[bgm];"
-        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        f"[2:a]aresample=44100,aformat=channel_layouts=stereo,"
+        f"atrim=0:{merged_dur:.4f},asetpts=PTS-STARTPTS[sfx];"
+        "[0:a][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
         "alimiter=limit=0.95[aout]"
     )
 
-    # Always write global synced SRT & ASS using exact measured segment durations
+    # Always write global synced SRT & active-word-highlight ASS using exact segment durations
     cues = group_word_timings_into_cues(plan.blocks, cfg.is_short)
     write_srt_and_ass(cues, srt_path, ass_path, cfg)
 
     if cfg.subtitles and cues:
-        log.info("Burning dynamic subtitles + mixing ambient BGM (vol=%.2f, fade 1.5s/2s)...", BGM_VOLUME)
+        log.info(
+            "Burning word-highlight pop ASS subtitles + mixing BGM (vol=%.2f) & SFX (vol=%.2f)...",
+            BGM_VOLUME, SFX_VOLUME,
+        )
         sub_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(merged_path),
             "-stream_loop", "-1", "-i", str(bgm_path),
-            "-filter_complex", f"[0:v]ass={ass_path.name}[vout];{bgm_audio_filter}",
+            "-i", str(sfx_path),
+            "-filter_complex", f"[0:v]ass={ass_path.name}[vout];{audio_mix_filter}",
             "-map", "[vout]",
             "-map", "[aout]",
             "-c:v", "libx264",
@@ -1797,24 +2082,25 @@ def assemble_video(
             str(final_video_path),
         ]
         try:
-            run_cmd(sub_cmd, cwd=ass_path.parent, label="ffmpeg burn ass subtitles + bgm")
+            run_cmd(sub_cmd, cwd=ass_path.parent, label="ffmpeg burn ass subtitles + bgm + sfx")
         except Exception as exc:
-            log.warning("ASS subtitle burn failed (%s); falling back to FFmpeg SRT filter + BGM...", exc)
+            log.warning("ASS subtitle burn failed (%s); falling back to FFmpeg SRT filter + BGM + SFX...", exc)
             font_size = 12 if cfg.is_short else 15
-            margin_v = 66 if cfg.is_short else 22
-            primary = "&H0000EAFF" if cfg.is_short else "&H00FFFFFF"
+            margin_v = 80 if cfg.is_short else 26
+            primary = "&H0000D7FF" if cfg.is_short else "&H00FFFFFF"
             force_style = (
                 f"FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
                 f"PrimaryColour={primary},OutlineColour=&H00000000,"
-                f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,"
+                f"BackColour=&H96000000,BorderStyle=1,Outline=2,Shadow=1,"
                 f"Alignment=2,MarginV={margin_v}"
             )
             srt_cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(merged_path),
                 "-stream_loop", "-1", "-i", str(bgm_path),
+                "-i", str(sfx_path),
                 "-filter_complex",
-                f"[0:v]subtitles={srt_path.name}:force_style='{force_style}'[vout];{bgm_audio_filter}",
+                f"[0:v]subtitles={srt_path.name}:force_style='{force_style}'[vout];{audio_mix_filter}",
                 "-map", "[vout]",
                 "-map", "[aout]",
                 "-c:v", "libx264",
@@ -1829,14 +2115,18 @@ def assemble_video(
                 "-movflags", "+faststart",
                 str(final_video_path),
             ]
-            run_cmd(srt_cmd, cwd=srt_path.parent, label="ffmpeg burn srt subtitles + bgm")
+            run_cmd(srt_cmd, cwd=srt_path.parent, label="ffmpeg burn srt subtitles + bgm + sfx")
     else:
-        log.info("Mixing ambient BGM (vol=%.2f, fade 1.5s/2s) with stream-copied video...", BGM_VOLUME)
+        log.info(
+            "Mixing ambient BGM (vol=%.2f) + procedural SFX (vol=%.2f) with stream-copied video...",
+            BGM_VOLUME, SFX_VOLUME,
+        )
         mix_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(merged_path),
             "-stream_loop", "-1", "-i", str(bgm_path),
-            "-filter_complex", bgm_audio_filter,
+            "-i", str(sfx_path),
+            "-filter_complex", audio_mix_filter,
             "-map", "0:v",
             "-map", "[aout]",
             "-c:v", "copy",
@@ -1848,7 +2138,7 @@ def assemble_video(
             "-movflags", "+faststart",
             str(final_video_path),
         ]
-        run_cmd(mix_cmd, label="ffmpeg mix ambient bgm")
+        run_cmd(mix_cmd, label="ffmpeg mix ambient bgm + sfx")
 
     final_duration = probe_duration(final_video_path)
     size_mb = final_video_path.stat().st_size / (1024 * 1024)
