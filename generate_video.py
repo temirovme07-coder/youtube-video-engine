@@ -8,7 +8,7 @@ Pipeline:
   Step B: Voiceover (.mp3) & word-level timing (.srt + pixel-accurate .ass) via Edge-TTS.
   Step C: Dual Free AI Image Engine — Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)
           + Hugging Face Inference API (black-forest-labs/FLUX.1-schnell) with fast_fallback /
-          best_of_both sharpness selection and safe 3-worker concurrency (zero watermarks).
+          best_of_both sharpness selection and safe 2-worker concurrency (zero watermarks).
   Step D: Smooth director-assigned Ken Burns assembly + ambient background music mixing
           (volume=0.14, 1.5s fade-in, 2s fade-out) + optional dynamic subtitle burning via FFmpeg.
   Step E: Delivery of 3 thumbnails + final_video.mp4 (auto-split if >50MB) via Telegram Bot API.
@@ -64,9 +64,11 @@ CF_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 HF_FLUX_MODEL = "black-forest-labs/FLUX.1-schnell"
 HF_ROUTER_URL = f"https://router.huggingface.co/hf-inference/models/{HF_FLUX_MODEL}"
 HF_LEGACY_URL = f"https://api-inference.huggingface.co/models/{HF_FLUX_MODEL}"
+CF_REQUEST_TIMEOUT = 40
 IMAGE_REQUEST_TIMEOUT = 15
-IMAGE_MAX_RETRIES = 2
-IMAGE_MAX_WORKERS = 3
+IMAGE_MAX_RETRIES = 3
+IMAGE_RETRY_PAUSE_SEC = 2.0
+IMAGE_MAX_WORKERS = 2
 VALID_IMAGE_MODES = ("fast_fallback", "best_of_both")
 BGM_VOLUME = 0.14
 BGM_FADE_IN_SEC = 1.5
@@ -1365,7 +1367,7 @@ def _call_cloudflare_flux(prompt: str, cfg: Config) -> bytes:
         "Content-Type": "application/json",
     }
     payload = {"prompt": prompt[:1800], "steps": 4}
-    resp = requests.post(url, headers=headers, json=payload, timeout=IMAGE_REQUEST_TIMEOUT)
+    resp = requests.post(url, headers=headers, json=payload, timeout=CF_REQUEST_TIMEOUT)
     if resp.status_code != 200:
         snippet = resp.text[:300].replace("\n", " ").strip()
         raise RuntimeError(f"Cloudflare HTTP {resp.status_code}: {snippet}")
@@ -1434,7 +1436,7 @@ def _fetch_from_provider(
                 label, provider, attempt, IMAGE_MAX_RETRIES, last_err,
             )
             if attempt < IMAGE_MAX_RETRIES:
-                time.sleep(1.0)
+                time.sleep(IMAGE_RETRY_PAUSE_SEC)
     raise RuntimeError(f"{provider} failed after {IMAGE_MAX_RETRIES} attempts: {last_err}")
 
 
@@ -1536,10 +1538,10 @@ def generate_all_images(
 
     log.info(
         "Step C: Generating %d images (%d scene beats + %d thumbnails) at %dx%d | "
-        "mode=%s | providers=%s | workers=%d | timeout=%ds | retries=%d",
+        "mode=%s | providers=%s | workers=%d | cf_timeout=%ds | hf_timeout=%ds | retries=%d",
         len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths),
         cfg.width, cfg.height, cfg.image_mode, " -> ".join(active_providers),
-        IMAGE_MAX_WORKERS, IMAGE_REQUEST_TIMEOUT, IMAGE_MAX_RETRIES,
+        IMAGE_MAX_WORKERS, CF_REQUEST_TIMEOUT, IMAGE_REQUEST_TIMEOUT, IMAGE_MAX_RETRIES,
     )
 
     stats: Dict[str, int] = {"cloudflare": 0, "huggingface": 0}
