@@ -1,0 +1,5 @@
+google-generativeai>=0.8.5
+edge-tts>=7.0.0
+requests>=2.31.0
+mutagen>=1.47.0
+pillow>=10.0.0
