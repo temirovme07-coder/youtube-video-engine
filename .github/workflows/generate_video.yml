@@ -23,13 +23,25 @@ on:
           - auto
           - custom_script
       format:
-        description: "Video format (long = 16:9 8-12 min, short = 9:16 45-60s)"
+        description: "Video format (long = 16:9 widescreen, short = 9:16 35-55s)"
         required: true
         type: choice
         default: "short"
         options:
           - short
           - long
+      duration_minutes:
+        description: "Target duration in minutes for long format (ignored for shorts)"
+        required: false
+        type: choice
+        default: "8"
+        options:
+          - "auto"
+          - "3"
+          - "5"
+          - "8"
+          - "10"
+          - "12"
       image_mode:
         description: "Dual AI image strategy (fast_fallback = CF then HF; best_of_both = both in parallel, pick sharpest)"
         required: true
@@ -96,6 +108,7 @@ jobs:
           NICHE: ${{ github.event.inputs.niche }}
           MODE: ${{ github.event.inputs.mode }}
           FORMAT: ${{ github.event.inputs.format }}
+          TARGET_MINUTES: ${{ github.event.inputs.duration_minutes }}
           IMAGE_MODE: ${{ github.event.inputs.image_mode }}
           TOPIC: ${{ github.event.inputs.topic }}
           VOICE: ${{ github.event.inputs.voice }}
