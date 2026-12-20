@@ -202,6 +202,7 @@ class Config:
     telegram_bot_token: str
     output_dir: Path
     image_mode: str = "fast_fallback"
+    target_minutes: Optional[float] = None
     cf_account_id: Optional[str] = None
     cf_api_token: Optional[str] = None
     hf_token: Optional[str] = None
@@ -293,6 +294,11 @@ def load_config() -> Config:
         dest="image_mode",
         default=os.getenv("IMAGE_MODE", "fast_fallback"),
     )
+    parser.add_argument(
+        "--target-minutes",
+        dest="target_minutes",
+        default=os.getenv("TARGET_MINUTES", "auto"),
+    )
     parser.add_argument("--bgm-path", dest="bgm_path", default=os.getenv("BGM_PATH", ""))
     args = parser.parse_args()
 
@@ -300,6 +306,15 @@ def load_config() -> Config:
     mode = (args.mode or "").strip().lower()
     video_format = (args.video_format or "").strip().lower()
     image_mode = (args.image_mode or "fast_fallback").strip().lower()
+    target_minutes_raw = str(args.target_minutes or "").strip().lower()
+    target_minutes: Optional[float] = None
+    if video_format == "long" and target_minutes_raw and target_minutes_raw != "auto":
+        try:
+            parsed_mins = float(target_minutes_raw)
+            if parsed_mins > 0:
+                target_minutes = parsed_mins
+        except ValueError:
+            log.warning("Ignoring invalid TARGET_MINUTES='%s'; using auto long duration.", target_minutes_raw)
     topic = (args.topic or "").strip()
     voice = (args.voice or DEFAULT_VOICE).strip() or DEFAULT_VOICE
     subtitles = parse_bool(args.subtitles, default=True)
@@ -346,6 +361,7 @@ def load_config() -> Config:
         telegram_bot_token=telegram_bot_token,
         output_dir=output_dir,
         image_mode=image_mode,
+        target_minutes=target_minutes,
         cf_account_id=cf_account_id,
         cf_api_token=cf_api_token,
         hf_token=hf_token,
@@ -726,12 +742,16 @@ def build_video_plan(cfg: Config) -> VideoPlan:
         enforce_stoic_cliffhanger(plan.blocks)
 
     prev_motion = ""
+    min_beats = 3
+    max_beats = 5 if cfg.is_short else 3
     for idx, block in enumerate(plan.blocks, start=1):
         block.index = idx
         block.narration = clean_text(block.narration)
         block.emotion = clean_text(block.emotion) or "focused intensity"
         block.color_palette = clean_text(block.color_palette)
-        raw_beats = enforce_image_beat_count(block.image_prompts, block.narration, min_beats=3, max_beats=5)
+        raw_beats = enforce_image_beat_count(
+            block.image_prompts, block.narration, min_beats=min_beats, max_beats=max_beats
+        )
         block.image_prompts = [
             normalize_visual_prompt(
                 p,
@@ -846,19 +866,56 @@ Return EXACTLY this JSON schema:
     )
 
 
+def compute_long_video_targets(target_minutes: Optional[float]) -> Dict[str, Any]:
+    """Scale chapters, blocks, word count (~150 WPM), and image beats to match TARGET_MINUTES."""
+    minutes = float(target_minutes) if (target_minutes and target_minutes > 0) else 8.0
+    minutes = max(1.0, min(minutes, 25.0))
+    target_words = int(round(minutes * 150))  # ~145-155 WPM midpoint
+    # ~2.5 narration blocks per minute x 3 beats/block => ~63 imgs @ 8m, ~72 imgs @ 10m, ~90 imgs @ 12m
+    est_blocks = max(6, int(round(minutes * 2.5)))
+    beats_per_block = 3
+    num_chapters = max(3, min(12, int(round(est_blocks / 3.0))))
+    blocks_per_chapter = max(2, int(round(est_blocks / float(num_chapters))))
+    total_blocks = num_chapters * blocks_per_chapter
+    words_per_block = max(28, int(round(target_words / total_blocks)))
+    min_wpb = max(24, words_per_block - 6)
+    max_wpb = words_per_block + 6
+    disp_mins = int(round(minutes)) if abs(minutes - round(minutes)) < 1e-6 else round(minutes, 1)
+    return {
+        "minutes": disp_mins,
+        "target_words": target_words,
+        "num_chapters": num_chapters,
+        "blocks_per_chapter": blocks_per_chapter,
+        "total_blocks": total_blocks,
+        "words_per_block": words_per_block,
+        "min_wpb": min_wpb,
+        "max_wpb": max_wpb,
+        "beats_per_block": beats_per_block,
+        "est_images": total_blocks * beats_per_block,
+    }
+
+
 def _build_long_auto_plan(
     cfg: Config,
     client: GeminiClient,
     system_prompt: str,
     niche_cfg: Dict[str, Any],
 ) -> VideoPlan:
-    # Step A1: Outline & Metadata (8 chapters -> ~48-52 blocks -> ~1,400-1,600 words -> ~9.5-11 min)
-    outline_prompt = f"""Plan a high-retention long-form widescreen YouTube video (16:9, target 9-11 minutes total) on:
+    targets = compute_long_video_targets(cfg.target_minutes)
+    log.info(
+        "  Long-form duration target: %s min | ~%d words (~150 WPM) | %d chapters x %d blocks = %d blocks | ~%d images",
+        targets["minutes"], targets["target_words"],
+        targets["num_chapters"], targets["blocks_per_chapter"],
+        targets["total_blocks"], targets["est_images"],
+    )
+
+    # Step A1: Outline & Metadata scaled to target duration
+    outline_prompt = f"""Plan a high-retention long-form widescreen YouTube video (16:9, target EXACTLY {targets["minutes"]} minutes total, ~{targets["target_words"]} spoken words at ~150 WPM) on:
 "{cfg.topic}"
 
 Plan requirements:
-- Design 8 logical, tightly paced chapters progressing from a riveting Hook through escalating insights, stories, or frameworks to a memorable Conclusion.
-- Each chapter will later be expanded into 6 narration blocks (~26-32 words each, ~11-14s each), totaling ~48 blocks (~1,450 words, ~10 minutes).
+- Design EXACTLY {targets["num_chapters"]} logical, tightly paced chapters progressing from a riveting Hook through escalating insights, stories, or frameworks to a memorable Conclusion.
+- Each chapter will later be expanded into {targets["blocks_per_chapter"]} narration blocks (~{targets["min_wpb"]}-{targets["max_wpb"]} words each), totaling ~{targets["total_blocks"]} blocks (~{targets["target_words"]} words, ~{targets["minutes"]} minutes).
 - Provide 3 DISTINCT high-CTR 16:9 YouTube thumbnail prompts (completely different concepts/angles).
 
 Return EXACTLY this JSON schema:
@@ -872,14 +929,14 @@ Return EXACTLY this JSON schema:
       "number": 1,
       "title": "Chapter title",
       "summary": "2-sentence description of the key narrative beats, facts, or stories covered here",
-      "target_blocks": 6
+      "target_blocks": {targets["blocks_per_chapter"]}
     }}
   ]
 }}"""
 
     outline = client.generate_json(system_prompt, outline_prompt, temperature=0.75)
     chapters = outline.get("chapters") or []
-    if len(chapters) < 4:
+    if len(chapters) < 2:
         raise ValueError(f"Gemini returned too few chapters ({len(chapters)}) for long video.")
 
     title = clean_text(outline.get("title") or cfg.topic[:70])
@@ -896,10 +953,11 @@ Return EXACTLY this JSON schema:
         batch = chapters[batch_start : batch_start + batch_size]
         batch_desc = "\n".join(
             f"- Chapter {c.get('number', batch_start + i + 1)}: {c.get('title')} "
-            f"({int(c.get('target_blocks') or 6)} blocks) — {c.get('summary')}"
+            f"({int(c.get('target_blocks') or targets['blocks_per_chapter'])} blocks) — {c.get('summary')}"
             for i, c in enumerate(batch)
         )
-        expected_blocks = sum(int(c.get("target_blocks") or 6) for c in batch)
+        expected_blocks = sum(int(c.get("target_blocks") or targets["blocks_per_chapter"]) for c in batch)
+        expected_words = expected_blocks * targets["words_per_block"]
         is_final_batch = (batch_start + batch_size) >= len(chapters)
         ending_note = (
             "This is the FINAL batch — close cleanly with a memorable takeaway and subtle subscribe prompt."
@@ -907,22 +965,22 @@ Return EXACTLY this JSON schema:
             else "Build strong forward momentum and open loops leading naturally into the next chapter."
         )
 
-        batch_prompt = f"""Write narration blocks for a 10-minute YouTube video titled "{title}" (topic: "{cfg.topic}").
+        batch_prompt = f"""Write narration blocks for a {targets["minutes"]}-minute YouTube video (~{targets["target_words"]} total spoken words at ~150 WPM) titled "{title}" (topic: "{cfg.topic}").
 
 Previous narrative context:
 {recap}
 
-Write these chapters now ({expected_blocks} blocks total):
+Write these chapters now ({expected_blocks} blocks total, ~{expected_words} words for this batch):
 {batch_desc}
 
 Strict requirements:
-- Each block MUST be 26 to 34 spoken English words (~11-14 seconds when read aloud).
+- Each block MUST be {targets["min_wpb"]} to {targets["max_wpb"]} spoken English words so the full video hits ~{targets["minutes"]} minutes accurately (~{targets["target_words"]} words total).
 - No markdown headers, no stage directions, no "[Narrator]" labels inside "narration".
 - EVERY block MUST specify:
   * "emotion": exact emotional beat (e.g., "shocked realization", "cold determination", "quiet awe").
   * "color_palette": specific lighting and color atmosphere matching niche & emotion.
   * "camera_motion": alternating values from ["zoom_in", "zoom_out", "pan_left", "pan_right"] matching image_prompts length.
-  * "image_prompts": 3 to 4 DISTINCT sequential cinematic descriptions (cutting every 3-4 seconds). EACH prompt MUST specify: (1) exact subject & concrete action happening, (2) facial expression/body language, (3) rich detailed environment/background, (4) lighting, shadows & color palette, (5) camera composition (close-up, wide establishing shot, over-the-shoulder, etc.). NEVER repeat generic busts or statues!
+  * "image_prompts": EXACTLY {targets["beats_per_block"]} DISTINCT sequential cinematic descriptions distributed evenly across the block so there are NO long static stretches. EACH prompt MUST specify: (1) exact subject & concrete action happening, (2) facial expression/body language, (3) rich detailed environment/background, (4) lighting, shadows & color palette, (5) camera composition (close-up, wide establishing shot, over-the-shoulder, etc.). NEVER repeat generic busts or statues!
 - Keep smooth conversational transitions. {ending_note}
 
 Return EXACTLY this JSON schema:
@@ -931,7 +989,7 @@ Return EXACTLY this JSON schema:
   "blocks": [
     {{
       "chapter": "Chapter title",
-      "narration": "Exact spoken English text (26-34 words)...",
+      "narration": "Exact spoken English text ({targets["min_wpb"]}-{targets["max_wpb"]} words)...",
       "emotion": "shocked realization",
       "color_palette": "deep navy shadows, crisp emerald glow, warm gold key light",
       "camera_motion": ["zoom_in", "pan_left", "zoom_out"],
@@ -2463,6 +2521,7 @@ def save_plan_artifacts(cfg: Config, plan: VideoPlan, duration_sec: float, final
         "niche": cfg.niche,
         "mode": cfg.mode,
         "format": cfg.video_format,
+        "target_minutes": cfg.target_minutes if cfg.video_format == "long" else None,
         "image_mode": cfg.image_mode,
         "voice": cfg.voice,
         "subtitles": cfg.subtitles,
@@ -2502,10 +2561,13 @@ def main() -> int:
 
     log.info("=" * 68)
     log.info("YouTube Automated Video Generation Engine")
+    target_label = (
+        f"{cfg.target_minutes:g}m" if (cfg.video_format == "long" and cfg.target_minutes) else "auto"
+    )
     log.info(
-        "NICHE=%s | MODE=%s | FORMAT=%s (%dx%d) | IMAGE_MODE=%s | VOICE=%s | SUBTITLES=%s",
+        "NICHE=%s | MODE=%s | FORMAT=%s (%dx%d) | TARGET_MINUTES=%s | IMAGE_MODE=%s | VOICE=%s | SUBTITLES=%s",
         cfg.niche, cfg.mode, cfg.video_format, cfg.width, cfg.height,
-        cfg.image_mode, cfg.voice, cfg.subtitles,
+        target_label, cfg.image_mode, cfg.voice, cfg.subtitles,
     )
     log.info("=" * 68)
 
