@@ -1,86 +1,61 @@
-name: Generate YouTube Video
+name: Generate Long-Form YouTube Video
 
 on:
   workflow_dispatch:
     inputs:
       niche:
-        description: "Content niche & visual STYLE_LOCK"
+        description: "Content niche (strictly 16:9 long-form evergreen niches)"
         required: true
         type: choice
         default: "finance_all"
         options:
           - finance_all
           - psychology
-          - stickman_history
-          - shorts_fitness_3d
-          - shorts_stoic_series
+      duration_minutes:
+        description: "Target duration in minutes (~150 WPM)"
+        required: true
+        type: choice
+        default: "8"
+        options:
+          - "8"
+          - "9"
+          - "10"
+      topic:
+        description: "Video topic or title"
+        required: true
+        type: string
       mode:
-        description: "Script mode (auto generates script; custom_script keeps your exact text)"
+        description: "Script mode (auto generates script; custom_script preserves your text)"
         required: true
         type: choice
         default: "auto"
         options:
           - auto
           - custom_script
-      format:
-        description: "Video format (long = 16:9 widescreen, short = 9:16 35-55s)"
-        required: true
-        type: choice
-        default: "short"
-        options:
-          - short
-          - long
-      duration_minutes:
-        description: "Target duration in minutes for long format (ignored for shorts)"
-        required: false
-        type: choice
-        default: "8"
-        options:
-          - "auto"
-          - "3"
-          - "5"
-          - "8"
-          - "10"
-          - "12"
-      image_mode:
-        description: "Dual AI image strategy (fast_fallback = CF then HF; best_of_both = both in parallel, pick sharpest)"
-        required: true
-        type: choice
-        default: "fast_fallback"
-        options:
-          - fast_fallback
-          - best_of_both
-      topic:
-        description: "Video topic (or full custom script text when mode=custom_script)"
-        required: true
-        type: string
-      voice:
-        description: "Edge-TTS English voice name"
+      custom_script:
+        description: "Optional full custom English script (used when mode=custom_script)"
         required: false
         type: string
-        default: "en-US-ChristopherNeural"
+        default: ""
       subtitles:
-        description: "Burn dynamic stylized English subtitles into the video"
-        required: true
-        type: choice
-        default: "true"
-        options:
-          - "true"
-          - "false"
+        description: "Burn dynamic stylized word-highlight English subtitles"
+        required: false
+        type: boolean
+        default: true
       chat_id:
         description: "Telegram chat ID to receive thumbnails and final video"
         required: false
         type: string
-        default: ""
+        default: "7664991729"
 
 permissions:
   contents: read
 
 jobs:
   generate:
-    name: Build & Deliver Video
+    name: Build & Deliver Long-Form Video (16:9)
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event.inputs.format == 'long' && 25 || 15 }}
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -103,21 +78,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Generate video & deliver to Telegram
+      - name: Generate long-form video & deliver to Telegram
         env:
           NICHE: ${{ github.event.inputs.niche }}
-          MODE: ${{ github.event.inputs.mode }}
-          FORMAT: ${{ github.event.inputs.format }}
           TARGET_MINUTES: ${{ github.event.inputs.duration_minutes }}
-          IMAGE_MODE: ${{ github.event.inputs.image_mode }}
           TOPIC: ${{ github.event.inputs.topic }}
-          VOICE: ${{ github.event.inputs.voice }}
+          MODE: ${{ github.event.inputs.mode }}
+          CUSTOM_SCRIPT: ${{ github.event.inputs.custom_script }}
           SUBTITLES: ${{ github.event.inputs.subtitles }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python generate_video.py
 
@@ -125,7 +99,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: youtube-video-${{ github.event.inputs.niche }}-${{ github.event.inputs.format }}-${{ github.run_number }}
+          name: youtube-long-${{ github.event.inputs.niche }}-${{ github.event.inputs.duration_minutes }}m-${{ github.run_number }}
           retention-days: 14
           if-no-files-found: warn
           path: |
@@ -135,4 +109,5 @@ jobs:
             output/subtitles.ass
             output/script.json
             output/metadata.txt
+
 
