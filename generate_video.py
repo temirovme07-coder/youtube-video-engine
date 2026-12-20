@@ -60,6 +60,9 @@ log = logging.getLogger("yt-auto-engine")
 DEFAULT_VOICE = "en-US-ChristopherNeural"
 FPS = 30
 TELEGRAM_MAX_BYTES = 48 * 1024 * 1024  # 48 MB safety margin below 50 MB Bot API limit
+TELEGRAM_TIMEOUT = (15, 60)  # (connect_timeout, read_timeout) seconds
+TELEGRAM_MAX_RETRIES = 2  # initial attempt + up to 2 retries
+TELEGRAM_RETRY_PAUSE_SEC = 3.0
 CF_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 HF_FLUX_MODEL = "black-forest-labs/FLUX.1-schnell"
 HF_ROUTER_URL = f"https://router.huggingface.co/hf-inference/models/{HF_FLUX_MODEL}"
@@ -2160,10 +2163,18 @@ def _github_run_url() -> Optional[str]:
     return None
 
 
-def _tg_post(bot_token: str, method: str, data: Dict[str, Any], files: Optional[Dict[str, Any]] = None, timeout: int = 120) -> Dict[str, Any]:
+def _tg_post(
+    bot_token: str,
+    method: str,
+    data: Dict[str, Any],
+    files: Optional[Dict[str, Any]] = None,
+    timeout: Tuple[int, int] = TELEGRAM_TIMEOUT,
+) -> Dict[str, Any]:
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    total_attempts = 1 + TELEGRAM_MAX_RETRIES
     last_err: Optional[Exception] = None
-    for attempt in range(1, 4):
+
+    for attempt in range(1, total_attempts + 1):
         try:
             # Rewind any file objects before retry
             if files:
@@ -2172,15 +2183,34 @@ def _tg_post(bot_token: str, method: str, data: Dict[str, Any], files: Optional[
                         val[1].seek(0)
                     elif hasattr(val, "seek"):
                         val.seek(0)
+
+            log.info(
+                "  Telegram %s attempt %d/%d (timeout=%s)...",
+                method, attempt, total_attempts, timeout,
+            )
             resp = requests.post(url, data=data, files=files, timeout=timeout)
-            payload = resp.json() if resp.headers.get("Content-Type", "").startswith("application/json") else {}
+            body_preview = resp.text[:400].replace("\n", " ").strip()
+            ctype = resp.headers.get("Content-Type", "").lower()
+            payload = resp.json() if ctype.startswith("application/json") else {}
+
             if resp.status_code == 200 and payload.get("ok"):
+                log.info(
+                    "  Telegram %s OK (HTTP %d): %s",
+                    method, resp.status_code, body_preview,
+                )
                 return payload
-            raise RuntimeError(f"Telegram {method} failed (HTTP {resp.status_code}): {resp.text[:400]}")
+
+            raise RuntimeError(f"HTTP {resp.status_code}: {body_preview}")
         except Exception as exc:
             last_err = exc
-            time.sleep(3 * attempt)
-    raise RuntimeError(str(last_err))
+            log.warning(
+                "  Telegram %s attempt %d/%d FAILED -> %s: %s",
+                method, attempt, total_attempts, type(exc).__name__, exc,
+            )
+            if attempt < total_attempts:
+                time.sleep(TELEGRAM_RETRY_PAUSE_SEC)
+
+    raise RuntimeError(f"Telegram {method} failed after {total_attempts} attempts: {last_err}")
 
 
 def _split_video_for_telegram(video_path: Path, total_duration: float, parts_dir: Path) -> List[Path]:
@@ -2249,7 +2279,15 @@ def deliver_to_telegram(
         summary_lines.extend(["", f"Full artifacts: {run_url}"])
     summary_text = "\n".join(summary_lines).strip()[:4000]
 
-    _tg_post(cfg.telegram_bot_token, "sendMessage", {"chat_id": cfg.chat_id, "text": summary_text})
+    try:
+        _tg_post(
+            cfg.telegram_bot_token,
+            "sendMessage",
+            {"chat_id": cfg.chat_id, "text": summary_text},
+            timeout=TELEGRAM_TIMEOUT,
+        )
+    except Exception as exc:
+        log.error("Telegram sendMessage (summary) failed: %s. Continuing...", exc)
 
     # Send 3 thumbnail variants
     existing_thumbs = [p for p in thumb_paths if p.exists()]
@@ -2273,55 +2311,76 @@ def deliver_to_telegram(
                     "sendMediaGroup",
                     {"chat_id": cfg.chat_id, "media": json.dumps(media)},
                     files=files_dict,
-                    timeout=120,
+                    timeout=TELEGRAM_TIMEOUT,
                 )
             finally:
                 for fh in open_handles:
                     fh.close()
         except Exception as exc:
-            log.warning("sendMediaGroup failed (%s); sending thumbnails individually...", exc)
+            log.warning("sendMediaGroup failed (%s); sending thumbnails individually via sendPhoto...", exc)
             for idx, tp in enumerate(existing_thumbs, start=1):
-                with open(tp, "rb") as fh:
-                    _tg_post(
-                        cfg.telegram_bot_token,
-                        "sendPhoto",
-                        {"chat_id": cfg.chat_id, "caption": f"Thumbnail #{idx} — {plan.title[:160]}"},
-                        files={"photo": (tp.name, fh, "image/jpeg")},
-                        timeout=120,
-                    )
+                try:
+                    with open(tp, "rb") as fh:
+                        _tg_post(
+                            cfg.telegram_bot_token,
+                            "sendPhoto",
+                            {"chat_id": cfg.chat_id, "caption": f"Thumbnail #{idx} — {plan.title[:160]}"},
+                            files={"photo": (tp.name, fh, "image/jpeg")},
+                            timeout=TELEGRAM_TIMEOUT,
+                        )
+                except Exception as photo_exc:
+                    log.error("Telegram sendPhoto (thumbnail #%d) failed: %s. Continuing...", idx, photo_exc)
 
-    # Deliver final video (single upload or auto-split if >48MB)
+    # Deliver final video (single upload or auto-split if >48MB) without crashing the workflow
     thumb_for_video: Optional[Path] = existing_thumbs[0] if existing_thumbs else None
-    if final_video_path.stat().st_size <= TELEGRAM_MAX_BYTES:
-        _send_single_video(cfg, final_video_path, duration_sec, f"{plan.title[:180]}", thumb_for_video, work_dir)
-    else:
-        log.info("final_video.mp4 is %.1f MB (>48 MB limit). Splitting cleanly for Telegram delivery...", size_mb)
-        parts_dir = work_dir / "telegram_parts"
-        parts = _split_video_for_telegram(final_video_path, duration_sec, parts_dir)
-        oversized = [p for p in parts if p.stat().st_size > TELEGRAM_MAX_BYTES]
-        if oversized or not parts:
-            msg = (
-                f"Video is {size_mb:.1f} MB (exceeds Telegram Bot API 50 MB limit) and could not be cleanly split."
-                + (f"\nDownload the full unsplit 1080p master here:\n{run_url}" if run_url else "")
+    try:
+        if final_video_path.stat().st_size <= TELEGRAM_MAX_BYTES:
+            _send_single_video(
+                cfg, final_video_path, duration_sec, f"{plan.title[:180]}", thumb_for_video, work_dir
             )
-            _tg_post(cfg.telegram_bot_token, "sendMessage", {"chat_id": cfg.chat_id, "text": msg})
         else:
-            notice = f"Sending {len(parts)} lossless parts (master is {size_mb:.1f} MB > Telegram 50 MB limit)."
-            if run_url:
-                notice += f"\nUnsplit master artifact: {run_url}"
-            _tg_post(cfg.telegram_bot_token, "sendMessage", {"chat_id": cfg.chat_id, "text": notice})
-            for idx, part_path in enumerate(parts, start=1):
-                part_dur = probe_duration(part_path)
-                _send_single_video(
-                    cfg,
-                    part_path,
-                    part_dur,
-                    f"Part {idx}/{len(parts)} — {plan.title[:160]}",
-                    thumb_for_video if idx == 1 else None,
-                    work_dir,
+            log.info("final_video.mp4 is %.1f MB (>48 MB limit). Splitting cleanly for Telegram delivery...", size_mb)
+            parts_dir = work_dir / "telegram_parts"
+            parts = _split_video_for_telegram(final_video_path, duration_sec, parts_dir)
+            oversized = [p for p in parts if p.stat().st_size > TELEGRAM_MAX_BYTES]
+            if oversized or not parts:
+                msg = (
+                    f"Video is {size_mb:.1f} MB (exceeds Telegram Bot API 50 MB limit) and could not be cleanly split."
+                    + (f"\nDownload the full unsplit 1080p master here:\n{run_url}" if run_url else "")
                 )
-
-    log.info("Step E complete: Telegram delivery finished.")
+                _tg_post(
+                    cfg.telegram_bot_token,
+                    "sendMessage",
+                    {"chat_id": cfg.chat_id, "text": msg},
+                    timeout=TELEGRAM_TIMEOUT,
+                )
+            else:
+                notice = f"Sending {len(parts)} lossless parts (master is {size_mb:.1f} MB > Telegram 50 MB limit)."
+                if run_url:
+                    notice += f"\nUnsplit master artifact: {run_url}"
+                _tg_post(
+                    cfg.telegram_bot_token,
+                    "sendMessage",
+                    {"chat_id": cfg.chat_id, "text": notice},
+                    timeout=TELEGRAM_TIMEOUT,
+                )
+                for idx, part_path in enumerate(parts, start=1):
+                    part_dur = probe_duration(part_path)
+                    _send_single_video(
+                        cfg,
+                        part_path,
+                        part_dur,
+                        f"Part {idx}/{len(parts)} — {plan.title[:160]}",
+                        thumb_for_video if idx == 1 else None,
+                        work_dir,
+                    )
+        log.info("Step E complete: Telegram delivery finished.")
+    except Exception as exc:
+        log.error(
+            "Step E Telegram video delivery FAILED (%s). "
+            "Not crashing workflow because final_video.mp4 is safely saved for GitHub Artifacts.",
+            exc,
+        )
 
 
 def _send_single_video(
@@ -2331,7 +2390,8 @@ def _send_single_video(
     caption: str,
     thumb_path: Optional[Path] = None,
     work_dir: Optional[Path] = None,
-) -> None:
+) -> bool:
+    """Send MP4 via sendVideo; on failure/timeout fall back cleanly to sendDocument."""
     data = {
         "chat_id": cfg.chat_id,
         "caption": caption[:1000],
@@ -2359,10 +2419,35 @@ def _send_single_video(
                 files["thumbnail"] = ("thumbnail.jpg", tf, "image/jpeg")
             except Exception:
                 pass
-        _tg_post(cfg.telegram_bot_token, "sendVideo", data, files=files, timeout=300)
+        _tg_post(cfg.telegram_bot_token, "sendVideo", data, files=files, timeout=TELEGRAM_TIMEOUT)
+        return True
+    except Exception as exc:
+        log.warning(
+            "sendVideo failed for %s (%s). Falling back to sendDocument...",
+            video_path.name, exc,
+        )
     finally:
         for fh in open_handles:
             fh.close()
+
+    # Fallback: upload as a plain MP4 document
+    try:
+        with open(video_path, "rb") as df:
+            _tg_post(
+                cfg.telegram_bot_token,
+                "sendDocument",
+                {"chat_id": cfg.chat_id, "caption": caption[:1000]},
+                files={"document": (video_path.name, df, "video/mp4")},
+                timeout=TELEGRAM_TIMEOUT,
+            )
+        return True
+    except Exception as doc_exc:
+        log.error(
+            "sendDocument fallback also failed for %s (%s). "
+            "Continuing without crashing workflow (video saved as GitHub Artifact).",
+            video_path.name, doc_exc,
+        )
+        return False
 
 
 # ---------------------------------------------------------------------------
