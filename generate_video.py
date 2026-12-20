@@ -11,8 +11,8 @@ Pipeline:
           visual prompts (no generic filler) + 4 sequential beats per block (~3.8-4.8s/image)
           + 3 high-CTR 16:9 thumbnail prompts.
   Step B: Edge-TTS voiceover (.mp3) & exact WordBoundary timestamps (.srt + .ass).
-  Step C: Zero-crash 4-provider free AI image chain (Cloudflare single account ->
-          SiliconFlow -> Hugging Face -> Pollinations.ai) with strict validation & stats.
+  Step C: Zero-crash 4-provider free AI image chain (Cloudflare 3 accounts ->
+          SiliconFlow -> Hugging Face -> Pollinations.ai) with 2.5s safe pacing & stats.
   Step D: Smooth varied Ken Burns motion + vignette/contrast/grain + ambient BGM (14%)
           + procedural SFX (22%) + 1s master audio fade-out + word-highlight pop .ass
           subtitles via FFmpeg -> 1280x720 16:9 final_video.mp4.
@@ -82,18 +82,19 @@ CF_REQUEST_TIMEOUT = 35
 SILICONFLOW_URL = "https://api.siliconflow.com/v1/images/generations"
 SILICONFLOW_MODEL = "black-forest-labs/FLUX.1-schnell"
 SILICONFLOW_TIMEOUT = 35
+SILICONFLOW_BACKOFFS = (3, 6, 10)
 
 HF_FLUX_MODEL = "black-forest-labs/FLUX.1-schnell"
 HF_ROUTER_URL = f"https://router.huggingface.co/hf-inference/models/{HF_FLUX_MODEL}"
-HF_LEGACY_URL = f"https://api-inference.huggingface.co/models/{HF_FLUX_MODEL}"
 HF_TIMEOUT = 35
 
 POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
 POLLINATIONS_TIMEOUT = 50
 POLLINATIONS_MAX_RETRIES = 3
 
-IMAGE_MAX_WORKERS = 3
-MIN_VALID_IMAGE_BYTES = 4096
+IMAGE_MAX_WORKERS = 1
+IMAGE_REQUEST_DELAY_SEC = 2.5
+MIN_VALID_IMAGE_BYTES = 5000
 
 # Audio mixing constants
 BGM_VOLUME = 0.14
@@ -179,6 +180,13 @@ STYLE_LOCK: Dict[str, Dict[str, Any]] = {
 
 
 @dataclass
+class CloudflareAccount:
+    label: str
+    account_id: str
+    api_token: str
+
+
+@dataclass
 class Config:
     niche: str
     mode: str
@@ -191,16 +199,11 @@ class Config:
     gemini_api_key: str
     telegram_bot_token: str
     output_dir: Path
-    cf_account_id: Optional[str] = None
-    cf_api_token: Optional[str] = None
+    cf_accounts: List[CloudflareAccount] = field(default_factory=list)
     siliconflow_api_key: Optional[str] = None
     hf_token: Optional[str] = None
     gemini_model_override: Optional[str] = None
     bgm_path: Optional[Path] = None
-
-    @property
-    def has_cloudflare(self) -> bool:
-        return bool(self.cf_account_id and self.cf_api_token)
 
 
 @dataclass
@@ -242,6 +245,17 @@ def parse_bool(value: Any, default: bool = True) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+def load_cf_accounts() -> List[CloudflareAccount]:
+    """Build CF_ACCOUNTS dynamically from accounts 1, 2, and 3."""
+    accounts: List[CloudflareAccount] = []
+    for idx, suffix in enumerate(("", "_2", "_3"), start=1):
+        acc_id = (os.getenv(f"CF_ACCOUNT_ID{suffix}") or "").strip()
+        token = (os.getenv(f"CF_API_TOKEN{suffix}") or "").strip()
+        if acc_id and token:
+            accounts.append(CloudflareAccount(label=f"CF#{idx}", account_id=acc_id, api_token=token))
+    return accounts
+
+
 def load_config() -> Config:
     parser = argparse.ArgumentParser(
         description="Long-Form Automated YouTube Video Engine (16:9 | finance_all & psychology)"
@@ -270,8 +284,7 @@ def load_config() -> Config:
     gemini_model_override = (os.getenv("GEMINI_MODEL") or "").strip() or None
     siliconflow_api_key = (os.getenv("SILICONFLOW_API_KEY") or "").strip() or None
     hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
-    cf_account_id = (os.getenv("CF_ACCOUNT_ID") or "").strip() or None
-    cf_api_token = (os.getenv("CF_API_TOKEN") or "").strip() or None
+    cf_accounts = load_cf_accounts()
     bgm_raw = (args.bgm_path or "").strip()
     bgm_path = Path(bgm_raw).resolve() if bgm_raw else None
 
@@ -312,8 +325,7 @@ def load_config() -> Config:
         gemini_api_key=gemini_api_key,
         telegram_bot_token=telegram_bot_token,
         output_dir=output_dir,
-        cf_account_id=cf_account_id,
-        cf_api_token=cf_api_token,
+        cf_accounts=cf_accounts,
         siliconflow_api_key=siliconflow_api_key,
         hf_token=hf_token,
         gemini_model_override=gemini_model_override,
@@ -374,11 +386,11 @@ def clean_text(text: str) -> str:
 
 
 def compute_long_targets(target_minutes: int) -> Dict[str, int]:
-    """Hit ~150 WPM and ~3.8-4.8s per unique image (~112-128 images for 8-10 min)."""
+    """Hit ~150 WPM and strictly 10 unique images per minute (~1 image every 6 seconds)."""
     presets = {
-        8: (7, 4, 4, 1200),   # 28 blocks x 4 imgs = 112 images (~4.3s/img)
-        9: (6, 5, 4, 1350),   # 30 blocks x 4 imgs = 120 images (~4.5s/img)
-        10: (8, 4, 4, 1500),  # 32 blocks x 4 imgs = 128 images (~4.7s/img)
+        8: (5, 4, 4, 1200),   # 20 blocks x 4 imgs = 80 images (~6.0s/img)
+        9: (6, 5, 3, 1350),   # 30 blocks x 3 imgs = 90 images (~6.0s/img)
+        10: (5, 5, 4, 1500),  # 25 blocks x 4 imgs = 100 images (~6.0s/img)
     }
     num_chapters, blocks_per_chapter, beats_per_block, target_words = presets.get(target_minutes, presets[8])
     total_blocks = num_chapters * blocks_per_chapter
@@ -391,8 +403,8 @@ def compute_long_targets(target_minutes: int) -> Dict[str, int]:
         "total_blocks": total_blocks,
         "beats_per_block": beats_per_block,
         "words_per_block": words_per_block,
-        "min_wpb": max(34, words_per_block - 5),
-        "max_wpb": words_per_block + 5,
+        "min_wpb": max(34, words_per_block - 6),
+        "max_wpb": words_per_block + 6,
         "est_images": total_blocks * beats_per_block,
     }
 
@@ -650,7 +662,7 @@ def build_video_plan(cfg: Config) -> VideoPlan:
 
     if cfg.mode == "custom_script":
         plan = _build_custom_script_plan(cfg, client, system_prompt)
-        beats_per_block = 4
+        beats_per_block = 3
     else:
         targets = compute_long_targets(cfg.target_minutes)
         beats_per_block = targets["beats_per_block"]
@@ -778,12 +790,8 @@ STRICT REQUIREMENTS:
 - EVERY block MUST include:
   * "emotion": exact emotional beat (e.g., "urgent realization", "cold analytical tension", "dawning dread").
   * "color_palette": specific lighting and color palette matching the niche & emotion.
-  * "camera_motion": EXACTLY 4 alternating strings from ["zoom_in", "zoom_out", "pan_left", "pan_right"].
-  * "image_prompts": EXACTLY {targets['beats_per_block']} LITERAL, sequential 16:9 visual descriptions mapped directly to quarters of the spoken narration:
-    - Prompt 1 illustrates words 1-25% of this block
-    - Prompt 2 illustrates words 25-50% of this block
-    - Prompt 3 illustrates words 50-75% of this block
-    - Prompt 4 illustrates words 75-100% of this block
+  * "camera_motion": EXACTLY {targets['beats_per_block']} alternating strings from ["zoom_in", "zoom_out", "pan_left", "pan_right"].
+  * "image_prompts": EXACTLY {targets['beats_per_block']} LITERAL, sequential 16:9 visual descriptions mapped evenly in order across the spoken narration (~6 seconds per image).
     ZERO generic filler! Every single frame must visually depict the exact concept, metric, or emotional beat spoken right then.
 
 Return EXACTLY this JSON schema:
@@ -795,12 +803,11 @@ Return EXACTLY this JSON schema:
       "narration": "Exact spoken English text ({targets['min_wpb']}-{targets['max_wpb']} words)...",
       "emotion": "urgent realization",
       "color_palette": "obsidian navy shadows, glowing emerald data highlights, warm gold rim light",
-      "camera_motion": ["zoom_in", "pan_right", "zoom_out", "pan_left"],
+      "camera_motion": ["zoom_in", "pan_right", "zoom_out"],
       "image_prompts": [
-        "Beat 1 literal frame for first quarter...",
-        "Beat 2 literal frame for second quarter...",
-        "Beat 3 literal frame for third quarter...",
-        "Beat 4 literal frame for fourth quarter..."
+        "Beat 1 literal frame matching opening of this block...",
+        "Beat 2 literal frame matching middle of this block...",
+        "Beat 3 literal frame matching end of this block..."
       ]
     }}
   ]
@@ -839,8 +846,8 @@ def _build_custom_script_plan(
     client: GeminiClient,
     system_prompt: str,
 ) -> VideoPlan:
-    raw_blocks = split_custom_script_into_blocks(cfg.custom_script, words_per_block=44)
-    log.info("Custom script split verbatim into %d narration blocks (~%d images).", len(raw_blocks), len(raw_blocks) * 4)
+    raw_blocks = split_custom_script_into_blocks(cfg.custom_script, words_per_block=45)
+    log.info("Custom script split verbatim into %d narration blocks (~%d images, ~6s/img).", len(raw_blocks), len(raw_blocks) * 3)
 
     title = cfg.topic[:72] if cfg.topic and len(cfg.topic) <= 72 else "Deep-Dive Explainer"
     description = ""
@@ -865,8 +872,8 @@ def _build_custom_script_plan(
 For EACH numbered block below, return:
 - "emotion": exact emotional beat
 - "color_palette": lighting & color palette matching the niche and emotion
-- "camera_motion": EXACTLY 4 alternating motions from ["zoom_in", "zoom_out", "pan_left", "pan_right"]
-- "image_prompts": EXACTLY 4 LITERAL sequential visual descriptions mapped phrase-by-phrase to quarters of that block's exact narration (ZERO generic filler!).
+- "camera_motion": EXACTLY 3 alternating motions from ["zoom_in", "zoom_out", "pan_left", "pan_right"]
+- "image_prompts": EXACTLY 3 LITERAL sequential visual descriptions mapped phrase-by-phrase across that block's exact narration (~6s/image, ZERO generic filler!).
 {"Also include title, description, tags, and 3 DISTINCT high-CTR 16:9 thumbnail prompts." if include_meta else ""}
 
 Blocks:
@@ -879,8 +886,8 @@ Return EXACTLY this JSON schema:
       "number": {start + 1},
       "emotion": "cold analytical tension",
       "color_palette": "dark navy obsidian, emerald green glow, warm gold rim light",
-      "camera_motion": ["zoom_in", "pan_right", "zoom_out", "pan_left"],
-      "image_prompts": ["Beat 1...", "Beat 2...", "Beat 3...", "Beat 4..."]
+      "camera_motion": ["zoom_in", "pan_right", "zoom_out"],
+      "image_prompts": ["Beat 1...", "Beat 2...", "Beat 3..."]
     }}
   ]
 }}"""
@@ -1171,77 +1178,110 @@ class ImageProviderChain:
         self.cfg = cfg
         self.style_lock = STYLE_LOCK[cfg.niche]["style"]
         self._lock = threading.Lock()
-        self.cf_exhausted = False
+        self._sem = threading.Semaphore(IMAGE_MAX_WORKERS)
+        self._last_req_ts = 0.0
+        self.exhausted_cf_indices: Set[int] = set()
+        self._cf_cursor = 0
         self.siliconflow_dead = False
         self.hf_dead = False
+        self.hf_first_error_logged = False
         self.stats: Dict[str, int] = {"cf": 0, "siliconflow": 0, "hf": 0, "poll": 0, "failed": 0}
+        self.cf_account_stats: Dict[str, int] = {a.label: 0 for a in cfg.cf_accounts}
 
-    def _mark_cf_exhausted(self, reason: str) -> None:
+    def _pace_request(self) -> None:
+        """Enforce polite 2.5s delay between outbound image requests to prevent 429/503 bursts."""
         with self._lock:
-            if not self.cf_exhausted:
-                self.cf_exhausted = True
+            now = time.monotonic()
+            elapsed = now - self._last_req_ts
+            wait_for = IMAGE_REQUEST_DELAY_SEC - elapsed if self._last_req_ts > 0 else 0.0
+            if wait_for > 0:
+                self._last_req_ts = now + wait_for
+            else:
+                self._last_req_ts = now
+        if wait_for > 0:
+            time.sleep(wait_for)
+
+    def _next_cf_candidates(self) -> List[int]:
+        with self._lock:
+            n = len(self.cfg.cf_accounts)
+            if n == 0:
+                return []
+            start = self._cf_cursor % n
+            self._cf_cursor = (self._cf_cursor + 1) % n
+            return [
+                (start + offset) % n
+                for offset in range(n)
+                if ((start + offset) % n) not in self.exhausted_cf_indices
+            ]
+
+    def _mark_cf_exhausted(self, idx: int, reason: str) -> None:
+        with self._lock:
+            if idx not in self.exhausted_cf_indices:
+                self.exhausted_cf_indices.add(idx)
+                acc = self.cfg.cf_accounts[idx]
+                remaining = len(self.cfg.cf_accounts) - len(self.exhausted_cf_indices)
                 log.warning(
-                    "  [SWITCH] Cloudflare exhausted (%s). Stopping Cloudflare requests for the rest of this run -> SiliconFlow/HF/Pollinations.",
-                    reason,
+                    "  [SWITCH] %s exhausted (%s). Marked exhausted; %d CF account(s) remaining.",
+                    acc.label, reason, remaining,
                 )
 
-    def _record_success(self, provider: str) -> None:
+    def _record_success(self, provider: str, cf_label: Optional[str] = None) -> None:
         with self._lock:
             self.stats[provider] = self.stats.get(provider, 0) + 1
+            if cf_label:
+                self.cf_account_stats[cf_label] = self.cf_account_stats.get(cf_label, 0) + 1
 
-    # --- Provider 1: Cloudflare Workers AI (single account, instant 429/4006 cutoff) ---
-    def _try_cloudflare(self, prompt: str, label: str) -> Optional[bytes]:
-        if not self.cfg.has_cloudflare:
-            return None
-        with self._lock:
-            if self.cf_exhausted:
-                return None
-
-        url = f"https://api.cloudflare.com/client/v4/accounts/{self.cfg.cf_account_id}/ai/run/{CF_FLUX_MODEL}"
-        headers = {
-            "Authorization": f"Bearer {self.cfg.cf_api_token}",
-            "Content-Type": "application/json",
-        }
-        for attempt in (1, 2):
+    # --- Provider 1: Cloudflare Workers AI (3 rotating accounts, instant 429/4006 failover) ---
+    def _try_cloudflare(self, prompt: str, label: str) -> Optional[Tuple[bytes, str]]:
+        candidates = self._next_cf_candidates()
+        for acc_idx in candidates:
             with self._lock:
-                if self.cf_exhausted:
-                    return None
-            use_prompt = prompt if attempt == 1 else _simplify_prompt(prompt, self.style_lock)
-            try:
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json={"prompt": use_prompt[:1800], "steps": 4},
-                    timeout=CF_REQUEST_TIMEOUT,
-                )
-                if _is_cf_exhausted_response(resp.status_code, resp.text):
-                    snippet = resp.text[:220].replace("\n", " ").strip()
-                    self._mark_cf_exhausted(f"HTTP {resp.status_code}: {snippet}")
-                    return None  # Immediately stop hitting Cloudflare — zero wasted retries!
-                if resp.status_code != 200:
-                    snippet = resp.text[:220].replace("\n", " ").strip()
-                    raise RuntimeError(f"HTTP {resp.status_code}: {snippet}")
-                data = resp.json()
-                if not data.get("success"):
-                    err_text = json.dumps(data.get("errors", []))
-                    if _is_cf_exhausted_response(200, err_text):
-                        self._mark_cf_exhausted(f"API error: {err_text[:200]}")
-                        return None
-                    raise RuntimeError(f"API error: {err_text[:220]}")
-                b64_img = (data.get("result") or {}).get("image")
-                if not b64_img:
-                    raise RuntimeError("Missing result.image base64 payload")
-                raw = base64.b64decode(b64_img)
-                if len(raw) <= MIN_VALID_IMAGE_BYTES:
-                    raise ValueError(f"Tiny payload ({len(raw)} bytes)")
-                return raw
-            except Exception as exc:
-                log.warning("  [%s] Cloudflare attempt %d/2 failed -> %s: %s", label, attempt, type(exc).__name__, exc)
-                if attempt == 1:
-                    time.sleep(1.5)
+                if acc_idx in self.exhausted_cf_indices:
+                    continue
+            acc = self.cfg.cf_accounts[acc_idx]
+            url = f"https://api.cloudflare.com/client/v4/accounts/{acc.account_id}/ai/run/{CF_FLUX_MODEL}"
+            headers = {
+                "Authorization": f"Bearer {acc.api_token}",
+                "Content-Type": "application/json",
+            }
+            for attempt in (1, 2):
+                use_prompt = prompt if attempt == 1 else _simplify_prompt(prompt, self.style_lock)
+                self._pace_request()
+                try:
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        json={"prompt": use_prompt[:1800], "steps": 4},
+                        timeout=CF_REQUEST_TIMEOUT,
+                    )
+                    if _is_cf_exhausted_response(resp.status_code, resp.text):
+                        snippet = resp.text[:220].replace("\n", " ").strip()
+                        self._mark_cf_exhausted(acc_idx, f"HTTP {resp.status_code}: {snippet}")
+                        break  # Immediately switch to next CF account — zero wasted retries!
+                    if resp.status_code != 200:
+                        snippet = resp.text[:220].replace("\n", " ").strip()
+                        raise RuntimeError(f"HTTP {resp.status_code}: {snippet}")
+                    data = resp.json()
+                    if not data.get("success"):
+                        err_text = json.dumps(data.get("errors", []))
+                        if _is_cf_exhausted_response(200, err_text):
+                            self._mark_cf_exhausted(acc_idx, f"API error: {err_text[:200]}")
+                            break
+                        raise RuntimeError(f"API error: {err_text[:220]}")
+                    b64_img = (data.get("result") or {}).get("image")
+                    if not b64_img:
+                        raise RuntimeError("Missing result.image base64 payload")
+                    raw = base64.b64decode(b64_img)
+                    if len(raw) <= MIN_VALID_IMAGE_BYTES:
+                        raise ValueError(f"Tiny payload ({len(raw)} bytes)")
+                    return raw, acc.label
+                except Exception as exc:
+                    log.warning("  [%s] %s attempt %d/2 failed -> %s: %s", label, acc.label, attempt, type(exc).__name__, exc)
+                    if attempt == 1:
+                        time.sleep(2.0)
         return None
 
-    # --- Provider 2: SiliconFlow (FLUX.1-schnell 1024x576) ---
+    # --- Provider 2: SiliconFlow (FLUX.1-schnell 1024x576, 3s/6s/10s backoff) ---
     def _try_siliconflow(self, prompt: str, label: str) -> Optional[bytes]:
         if not self.cfg.siliconflow_api_key or self.siliconflow_dead:
             return None
@@ -1250,8 +1290,10 @@ class ImageProviderChain:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        for attempt in (1, 2):
-            use_prompt = prompt if attempt == 1 else _simplify_prompt(prompt, self.style_lock)
+        max_attempts = 1 + len(SILICONFLOW_BACKOFFS)
+        for attempt in range(max_attempts):
+            use_prompt = prompt if attempt == 0 else _simplify_prompt(prompt, self.style_lock)
+            self._pace_request()
             try:
                 payload = {
                     "model": SILICONFLOW_MODEL,
@@ -1279,12 +1321,17 @@ class ImageProviderChain:
                     raise RuntimeError(f"Image download HTTP {img_resp.status_code} (len={len(img_resp.content)}, ctype={ctype})")
                 return img_resp.content
             except Exception as exc:
-                log.warning("  [%s] SiliconFlow attempt %d/2 failed -> %s: %s", label, attempt, type(exc).__name__, exc)
-                if attempt == 1:
-                    time.sleep(1.5)
+                log.warning(
+                    "  [%s] SiliconFlow attempt %d/%d failed -> %s: %s",
+                    label, attempt + 1, max_attempts, type(exc).__name__, exc,
+                )
+                if attempt < len(SILICONFLOW_BACKOFFS):
+                    wait_s = SILICONFLOW_BACKOFFS[attempt]
+                    log.info("  [%s] SiliconFlow backing off %ds...", label, wait_s)
+                    time.sleep(wait_s)
         return None
 
-    # --- Provider 3: Hugging Face Inference (FLUX.1-schnell) ---
+    # --- Provider 3: Hugging Face Router Inference (FLUX.1-schnell) ---
     def _try_huggingface(self, prompt: str, label: str) -> Optional[bytes]:
         if not self.cfg.hf_token or self.hf_dead:
             return None
@@ -1300,37 +1347,42 @@ class ImageProviderChain:
                 "parameters": {"width": AI_IMG_WIDTH, "height": AI_IMG_HEIGHT, "num_inference_steps": 4},
             }
             payload_min = {"inputs": use_prompt[:1800]}
+            self._pace_request()
             try:
                 last_err = "unknown Hugging Face error"
-                for url in (HF_ROUTER_URL, HF_LEGACY_URL):
-                    for payload in (payload_params, payload_min):
-                        resp = requests.post(url, headers=headers, json=payload, timeout=HF_TIMEOUT)
-                        ctype = resp.headers.get("Content-Type", "").lower()
-                        if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > MIN_VALID_IMAGE_BYTES:
-                            return resp.content
-                        if resp.status_code in (401, 403):
-                            snippet = resp.text[:220].replace("\n", " ").strip()
-                            with self._lock:
-                                self.hf_dead = True
-                            log.warning("  [SWITCH] HuggingFace disabled for run (HTTP %d): %s", resp.status_code, snippet)
-                            return None
-                        snippet = resp.text[:220].replace("\n", " ").strip()
-                        last_err = f"HTTP {resp.status_code} (ctype='{ctype}'): {snippet}"
-                        if resp.status_code in (400, 422) and payload is payload_params:
-                            continue
-                        if resp.status_code in (404, 410):
-                            break
-                        raise RuntimeError(last_err)
+                for payload in (payload_params, payload_min):
+                    resp = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=HF_TIMEOUT)
+                    ctype = resp.headers.get("Content-Type", "").lower()
+                    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > MIN_VALID_IMAGE_BYTES:
+                        return resp.content
+                    snippet = resp.text[:300].replace("\n", " ").strip()
+                    last_err = f"HTTP {resp.status_code} (ctype='{ctype}'): {snippet}"
+                    with self._lock:
+                        if not self.hf_first_error_logged:
+                            self.hf_first_error_logged = True
+                            log.error("  [HF FIRST ERROR] %s -> %s", HF_ROUTER_URL, last_err)
+                    if resp.status_code in (401, 403):
+                        with self._lock:
+                            self.hf_dead = True
+                        log.warning("  [SWITCH] HuggingFace disabled for run (HTTP %d): %s", resp.status_code, snippet)
+                        return None
+                    if resp.status_code in (400, 422) and payload is payload_params:
+                        continue
+                    raise RuntimeError(last_err)
                 raise RuntimeError(last_err)
             except Exception as exc:
+                with self._lock:
+                    if not self.hf_first_error_logged:
+                        self.hf_first_error_logged = True
+                        log.error("  [HF FIRST ERROR] %s -> %s: %s", HF_ROUTER_URL, type(exc).__name__, exc)
                 log.warning("  [%s] HuggingFace attempt %d/2 failed -> %s: %s", label, attempt, type(exc).__name__, exc)
                 if attempt == 1:
-                    time.sleep(1.5)
+                    time.sleep(2.0)
         return None
 
-    # --- Provider 4: Pollinations.ai (Keyless final fallback) ---
+    # --- Provider 4: Pollinations.ai (accepts valid image/* >5000B even on HTTP 503!) ---
     def _try_pollinations(self, prompt: str, label: str) -> Optional[bytes]:
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; YTLongEngine/2.0)", "Accept": "image/*"}
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; YTLongEngine/2.1)", "Accept": "image/*"}
         models = ("flux", "turbo", "flux")
         for attempt in range(POLLINATIONS_MAX_RETRIES):
             model = models[attempt % len(models)]
@@ -1340,11 +1392,23 @@ class ImageProviderChain:
                 f"{POLLINATIONS_BASE_URL}{encoded}"
                 f"?nologo=true&model={model}&width={AI_IMG_WIDTH}&height={AI_IMG_HEIGHT}"
             )
+            self._pace_request()
             try:
                 resp = requests.get(url, headers=headers, timeout=POLLINATIONS_TIMEOUT)
                 ctype = resp.headers.get("Content-Type", "").lower()
-                if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > MIN_VALID_IMAGE_BYTES:
-                    return resp.content
+                # CRITICAL: accept valid image bytes >5000B even when Pollinations returns HTTP 503!
+                if ctype.startswith("image/") and len(resp.content) > MIN_VALID_IMAGE_BYTES:
+                    try:
+                        with Image.open(BytesIO(resp.content)) as test_img:
+                            test_img.verify()
+                        if resp.status_code != 200:
+                            log.info(
+                                "  [%s] Pollinations(%s) returned HTTP %d WITH valid image (%d bytes) — accepting!",
+                                label, model, resp.status_code, len(resp.content),
+                            )
+                        return resp.content
+                    except Exception as pil_exc:
+                        raise RuntimeError(f"HTTP {resp.status_code} invalid image bytes: {pil_exc}")
                 snippet = resp.text[:220].replace("\n", " ").strip()
                 raise RuntimeError(f"HTTP {resp.status_code} (ctype='{ctype}', len={len(resp.content)}): {snippet}")
             except Exception as exc:
@@ -1357,49 +1421,51 @@ class ImageProviderChain:
         return None
 
     def fetch_and_save(self, prompt: str, out_path: Path, label: str) -> str:
-        # 1. Cloudflare Workers AI (single account)
-        cf_raw = self._try_cloudflare(prompt, label)
-        if cf_raw is not None:
-            try:
-                _verify_and_save_image(cf_raw, out_path)
-                self._record_success("cf")
-                return "cf"
-            except Exception as exc:
-                log.warning("  [%s] Invalid image bytes from Cloudflare: %s", label, exc)
+        with self._sem:
+            # 1. Cloudflare Workers AI (3 rotating accounts)
+            cf_result = self._try_cloudflare(prompt, label)
+            if cf_result is not None:
+                raw, cf_label = cf_result
+                try:
+                    _verify_and_save_image(raw, out_path)
+                    self._record_success("cf", cf_label=cf_label)
+                    return f"cf:{cf_label}"
+                except Exception as exc:
+                    log.warning("  [%s] Invalid image bytes from %s: %s", label, cf_label, exc)
 
-        # 2. SiliconFlow
-        sf_raw = self._try_siliconflow(prompt, label)
-        if sf_raw is not None:
-            try:
-                _verify_and_save_image(sf_raw, out_path)
-                self._record_success("siliconflow")
-                return "siliconflow"
-            except Exception as exc:
-                log.warning("  [%s] Invalid image bytes from SiliconFlow: %s", label, exc)
+            # 2. SiliconFlow
+            sf_raw = self._try_siliconflow(prompt, label)
+            if sf_raw is not None:
+                try:
+                    _verify_and_save_image(sf_raw, out_path)
+                    self._record_success("siliconflow")
+                    return "siliconflow"
+                except Exception as exc:
+                    log.warning("  [%s] Invalid image bytes from SiliconFlow: %s", label, exc)
 
-        # 3. Hugging Face Inference
-        hf_raw = self._try_huggingface(prompt, label)
-        if hf_raw is not None:
-            try:
-                _verify_and_save_image(hf_raw, out_path)
-                self._record_success("hf")
-                return "hf"
-            except Exception as exc:
-                log.warning("  [%s] Invalid image bytes from HuggingFace: %s", label, exc)
+            # 3. Hugging Face Inference
+            hf_raw = self._try_huggingface(prompt, label)
+            if hf_raw is not None:
+                try:
+                    _verify_and_save_image(hf_raw, out_path)
+                    self._record_success("hf")
+                    return "hf"
+                except Exception as exc:
+                    log.warning("  [%s] Invalid image bytes from HuggingFace: %s", label, exc)
 
-        # 4. Pollinations.ai (Keyless final fallback)
-        poll_raw = self._try_pollinations(prompt, label)
-        if poll_raw is not None:
-            try:
-                _verify_and_save_image(poll_raw, out_path)
-                self._record_success("poll")
-                return "poll"
-            except Exception as exc:
-                log.warning("  [%s] Invalid image bytes from Pollinations: %s", label, exc)
+            # 4. Pollinations.ai (keyless final fallback)
+            poll_raw = self._try_pollinations(prompt, label)
+            if poll_raw is not None:
+                try:
+                    _verify_and_save_image(poll_raw, out_path)
+                    self._record_success("poll")
+                    return "poll"
+                except Exception as exc:
+                    log.warning("  [%s] Invalid image bytes from Pollinations: %s", label, exc)
 
-        with self._lock:
-            self.stats["failed"] += 1
-        raise RuntimeError(f"Image [{label}] failed across ALL 4 providers (CF, SiliconFlow, HF, Pollinations).")
+            with self._lock:
+                self.stats["failed"] += 1
+            raise RuntimeError(f"Image [{label}] failed across ALL 4 providers (CF, SiliconFlow, HF, Pollinations).")
 
 
 def generate_all_images(cfg: Config, plan: VideoPlan, images_dir: Path, thumbs_dir: Path) -> List[Path]:
@@ -1423,10 +1489,11 @@ def generate_all_images(cfg: Config, plan: VideoPlan, images_dir: Path, thumbs_d
     chain = ImageProviderChain(cfg)
     log.info(
         "Step C: Generating %d images (%d scene beats + %d thumbnails) at %dx%d (rendered %dx%d) | "
-        "CF=%s | SiliconFlow=%s | HF=%s | Pollinations=enabled | workers=%d",
+        "CF accounts=%d | SiliconFlow=%s | HF=%s | Pollinations=enabled | workers=%d | delay=%.1fs",
         len(tasks), len(tasks) - len(thumb_paths), len(thumb_paths),
         AI_IMG_WIDTH, AI_IMG_HEIGHT, VIDEO_WIDTH, VIDEO_HEIGHT,
-        cfg.has_cloudflare, bool(cfg.siliconflow_api_key), bool(cfg.hf_token), IMAGE_MAX_WORKERS,
+        len(cfg.cf_accounts), bool(cfg.siliconflow_api_key), bool(cfg.hf_token),
+        IMAGE_MAX_WORKERS, IMAGE_REQUEST_DELAY_SEC,
     )
 
     failures: List[str] = []
@@ -1453,9 +1520,10 @@ def generate_all_images(cfg: Config, plan: VideoPlan, images_dir: Path, thumbs_d
                 log.error("  Image FAILED permanently: %s -> %s", label, exc)
 
     s = chain.stats
+    cf_detail = ", ".join(f"{k}={v}" for k, v in chain.cf_account_stats.items()) or "none"
     log.info(
-        "Step C summary: total=%d | cf=%d | siliconflow=%d | hf=%d | poll=%d | failed=%d",
-        len(tasks), s["cf"], s["siliconflow"], s["hf"], s["poll"], s["failed"],
+        "Step C summary: total=%d | cf=%d (%s) | siliconflow=%d | hf=%d | poll=%d | failed=%d",
+        len(tasks), s["cf"], cf_detail, s["siliconflow"], s["hf"], s["poll"], s["failed"],
     )
 
     if failures:
@@ -2101,9 +2169,9 @@ def main() -> int:
     log.info("=" * 72)
     log.info("Long-Form YouTube Video Generation Engine (16:9 Locked)")
     log.info(
-        "NICHE=%s | MODE=%s | TARGET=%dm | RES=%dx%d | SUBTITLES=%s | CF=%s",
+        "NICHE=%s | MODE=%s | TARGET=%dm | RES=%dx%d | SUBTITLES=%s | CF_ACCOUNTS=%d",
         cfg.niche, cfg.mode, cfg.target_minutes, VIDEO_WIDTH, VIDEO_HEIGHT,
-        cfg.subtitles, cfg.has_cloudflare,
+        cfg.subtitles, len(cfg.cf_accounts),
     )
     log.info("=" * 72)
 
