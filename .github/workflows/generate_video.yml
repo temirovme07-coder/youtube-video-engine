@@ -68,7 +68,7 @@ jobs:
   generate:
     name: Build & Deliver Video
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ github.event.inputs.format == 'long' && 25 || 15 }}
 
     steps:
       - name: Checkout repository
@@ -122,3 +122,4 @@ jobs:
             output/subtitles.ass
             output/script.json
             output/metadata.txt
+
