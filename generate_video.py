@@ -90,7 +90,9 @@ HF_TIMEOUT = 35
 
 POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
 POLLINATIONS_TIMEOUT = 50
-POLLINATIONS_MAX_RETRIES = 3
+POLLINATIONS_MAX_RETRIES = 2
+POLLINATIONS_COOLDOWN_SEC = 45.0
+NO_TEXT_SUFFIX = "no text, no letters, no numbers, no gibberish words, no watermarks"
 
 IMAGE_MAX_WORKERS = 1
 IMAGE_REQUEST_DELAY_SEC = 2.5
@@ -138,14 +140,17 @@ STYLE_LOCK: Dict[str, Dict[str, Any]] = {
         "tone": "sharp, authoritative, analytical, urgent, curiosity-driven, and practical",
         "forbidden": (
             "businessman in office, person at laptop, coffee shop, shaking hands, happy family, "
-            "smiling executive, generic desk selfie, generic city skyline with no concept"
+            "smiling executive, generic desk selfie, generic city skyline with no concept, "
+            "dollar bills with text, dashboards with numbers or labels, random crypto coins (unless topic is crypto)"
         ),
         "visual_rule": (
             "EVERY single image prompt MUST literally visualize the EXACT financial concept, number, or mechanism "
-            "spoken at that moment: glowing inflation erosion graphs, exponential compound-interest curves, "
-            "red vs. green market crashes and vertical spikes, heavy iron debt chains crushing coins vs. soaring "
-            "emerald-and-gold asset towers, cash-flow pipe diagrams, stark wealth-gap scale comparisons, "
-            "minimalist 3D financial infographics, vault gears, shrinking dollar bills, balance scales tilting violently."
+            "spoken at that moment WITHOUT printed text or numbers: glowing abstract inflation erosion graphs "
+            "(no axis labels or digits), exponential compound-interest curves, red vs. green market crashes and "
+            "vertical spikes, heavy iron debt chains vs. soaring emerald-and-gold asset towers, cash-flow pipe diagrams, "
+            "stark wealth-gap scale comparisons, minimalist 3D financial infographics, vault gears, blank gold bars, "
+            "and balance scales tilting violently. NEVER include dollar bills with text, dashboards with numbers, "
+            "or random crypto coins unless the video topic is specifically about crypto."
         ),
         "bgm_chords": (82.41, 110.00, 164.81, 220.00),  # Sleek dark A-minor focus drone
     },
@@ -426,10 +431,10 @@ def normalize_visual_prompt(
     if style_snippet not in prompt.lower():
         parts.append(style_lock)
     parts.append(ASPECT_PHRASE)
-    parts.append("ultra-detailed cinematic realism, no watermark, no logo, no gibberish text, sharp focus")
+    parts.append(f"ultra-detailed cinematic realism, sharp focus, no logo, {NO_TEXT_SUFFIX}")
     full = ", ".join(p for p in parts if p)
     if len(full) > max_len:
-        tail = f", {style_lock}, {ASPECT_PHRASE}, no watermark, no logo, sharp focus"
+        tail = f", {style_lock}, {ASPECT_PHRASE}, sharp focus, no logo, {NO_TEXT_SUFFIX}"
         allowed_head = max(200, max_len - len(tail))
         head = prompt[:allowed_head].rsplit(" ", 1)[0].rstrip(",.;:")
         full = f"{head}{tail}"
@@ -657,7 +662,9 @@ def build_video_plan(cfg: Config) -> VideoPlan:
         "(1) exact concrete subject & action/metaphor, (2) emotion/tension/micro-expression or data contrast, "
         "(3) detailed environment/background, (4) specific lighting, shadows, and color palette, "
         "(5) camera framing (macro close-up, wide establishing shot, over-the-shoulder, low-angle, high-angle). "
-        "NO gibberish text, NO captions, NO watermarks."
+        "NEVER depict dollar bills with printed text, dashboards/screens with numbers or labels, "
+        "charts with axis text, or random crypto coins unless the topic is specifically about cryptocurrency. "
+        f"{NO_TEXT_SUFFIX}."
     )
 
     if cfg.mode == "custom_script":
@@ -1163,7 +1170,7 @@ def _simplify_prompt(prompt: str, style_lock: str) -> str:
     parts = [p.strip() for p in clean_text(prompt).split(",") if p.strip()]
     head = ", ".join(parts[:3])[:300]
     style_short = ", ".join(s.strip() for s in style_lock.split(",")[:3])
-    return f"{head}, {style_short}, widescreen 16:9, ultra detailed, no text, no watermark"
+    return f"{head}, {style_short}, widescreen 16:9, ultra detailed, {NO_TEXT_SUFFIX}"
 
 
 def _is_cf_exhausted_response(status_code: int, body_text: str) -> bool:
@@ -1180,6 +1187,7 @@ class ImageProviderChain:
         self._lock = threading.Lock()
         self._sem = threading.Semaphore(IMAGE_MAX_WORKERS)
         self._last_req_ts = 0.0
+        self._last_poll_ts = 0.0
         self.exhausted_cf_indices: Set[int] = set()
         self._cf_cursor = 0
         self.siliconflow_dead = False
@@ -1380,10 +1388,10 @@ class ImageProviderChain:
                     time.sleep(2.0)
         return None
 
-    # --- Provider 4: Pollinations.ai (accepts valid image/* >5000B even on HTTP 503!) ---
+    # --- Provider 4: Pollinations.ai (STRICT HTTP 200 ONLY + 45s cooldown last resort) ---
     def _try_pollinations(self, prompt: str, label: str) -> Optional[bytes]:
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; YTLongEngine/2.1)", "Accept": "image/*"}
-        models = ("flux", "turbo", "flux")
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; YTLongEngine/2.2)", "Accept": "image/*"}
+        models = ("flux", "turbo")
         for attempt in range(POLLINATIONS_MAX_RETRIES):
             model = models[attempt % len(models)]
             use_prompt = prompt if attempt == 0 else _simplify_prompt(prompt, self.style_lock)
@@ -1392,32 +1400,49 @@ class ImageProviderChain:
                 f"{POLLINATIONS_BASE_URL}{encoded}"
                 f"?nologo=true&model={model}&width={AI_IMG_WIDTH}&height={AI_IMG_HEIGHT}"
             )
+            # Enforce strict 45s cooldown between Pollinations requests (last resort only)
+            with self._lock:
+                if self._last_poll_ts > 0:
+                    elapsed = time.monotonic() - self._last_poll_ts
+                    poll_wait = max(0.0, POLLINATIONS_COOLDOWN_SEC - elapsed)
+                else:
+                    poll_wait = 0.0
+            if poll_wait > 0:
+                log.info(
+                    "  [%s] Waiting %.1fs Pollinations cooldown (1 free image / 45s limit)...",
+                    label, poll_wait,
+                )
+                time.sleep(poll_wait)
+
             self._pace_request()
+            with self._lock:
+                self._last_poll_ts = time.monotonic()
+
             try:
                 resp = requests.get(url, headers=headers, timeout=POLLINATIONS_TIMEOUT)
                 ctype = resp.headers.get("Content-Type", "").lower()
-                # CRITICAL: accept valid image bytes >5000B even when Pollinations returns HTTP 503!
-                if ctype.startswith("image/") and len(resp.content) > MIN_VALID_IMAGE_BYTES:
-                    try:
-                        with Image.open(BytesIO(resp.content)) as test_img:
-                            test_img.verify()
-                        if resp.status_code != 200:
-                            log.info(
-                                "  [%s] Pollinations(%s) returned HTTP %d WITH valid image (%d bytes) — accepting!",
-                                label, model, resp.status_code, len(resp.content),
-                            )
-                        return resp.content
-                    except Exception as pil_exc:
-                        raise RuntimeError(f"HTTP {resp.status_code} invalid image bytes: {pil_exc}")
-                snippet = resp.text[:220].replace("\n", " ").strip()
-                raise RuntimeError(f"HTTP {resp.status_code} (ctype='{ctype}', len={len(resp.content)}): {snippet}")
+
+                # CRITICAL: NEVER accept HTTP 503 or ANY non-200 status (Pollinations serves a
+                # literal "Free limit reached" JPEG banner with HTTP 503!).
+                if resp.status_code != 200:
+                    raise RuntimeError(
+                        f"REJECTED non-200 HTTP {resp.status_code} (ctype='{ctype}', len={len(resp.content)}) "
+                        "— refusing rate-limit banner image"
+                    )
+                if not ctype.startswith("image/"):
+                    snippet = resp.text[:220].replace("\n", " ").strip()
+                    raise RuntimeError(f"HTTP 200 non-image Content-Type='{ctype}': {snippet}")
+                if len(resp.content) <= MIN_VALID_IMAGE_BYTES:
+                    raise RuntimeError(f"HTTP 200 image payload too small ({len(resp.content)} bytes)")
+
+                with Image.open(BytesIO(resp.content)) as test_img:
+                    test_img.verify()
+                return resp.content
             except Exception as exc:
                 log.warning(
-                    "  [%s] Pollinations(%s) attempt %d/%d failed -> %s: %s",
+                    "  [%s] Pollinations(%s) attempt %d/%d FAILED -> %s: %s",
                     label, model, attempt + 1, POLLINATIONS_MAX_RETRIES, type(exc).__name__, exc,
                 )
-                if attempt < POLLINATIONS_MAX_RETRIES - 1:
-                    time.sleep(3.0 * (attempt + 1))
         return None
 
     def fetch_and_save(self, prompt: str, out_path: Path, label: str) -> str:
